@@ -10,8 +10,18 @@ export type AiPhase =
   | 'rematch'
   | 'resume';
 
+export interface EjsVisionState {
+  started: boolean;
+  meanLuma: number;
+  motion: number;
+  visionReliable: boolean;
+}
+
 export interface AutoPlayAiContext {
   customFrame: number;
+  discActiveFrame: number;
+  stillFrames: number;
+  rematchCooldown: number;
   titleWaitFrames: number;
   menuWaitFrames: number;
 }
@@ -19,6 +29,9 @@ export interface AutoPlayAiContext {
 export function createAutoPlayAiContext(): AutoPlayAiContext {
   return {
     customFrame: 0,
+    discActiveFrame: 0,
+    stillFrames: 0,
+    rematchCooldown: 0,
     titleWaitFrames: 0,
     menuWaitFrames: 0,
   };
@@ -26,6 +39,9 @@ export function createAutoPlayAiContext(): AutoPlayAiContext {
 
 export function resetAutoPlayAiContext(ctx: AutoPlayAiContext): void {
   ctx.customFrame = 0;
+  ctx.discActiveFrame = 0;
+  ctx.stillFrames = 0;
+  ctx.rematchCooldown = 0;
   ctx.titleWaitFrames = 0;
   ctx.menuWaitFrames = 0;
 }
@@ -33,7 +49,7 @@ export function resetAutoPlayAiContext(ctx: AutoPlayAiContext): void {
 export function getAiPhaseLabel(phase: AiPhase): string {
   switch (phase) {
     case 'boot':
-      return 'AI: Booting BIOS';
+      return 'AI: Booting Game';
     case 'press_start':
       return 'AI: Tekan START';
     case 'select_new_game':
@@ -41,7 +57,7 @@ export function getAiPhaseLabel(phase: AiPhase): string {
     case 'playing':
       return 'AI: Sedang Bermain';
     case 'rematch':
-      return 'AI: Mulai Ulang Game';
+      return 'AI: Lanjut / Mulai Ulang';
     case 'resume':
       return 'AI: Lanjutkan Game';
     default:
@@ -68,11 +84,109 @@ export function computeAutoPlayInput(
   engine: EmulatorEngineState,
   activeGameId: GameDefinition['id'],
   isCustomExe: boolean,
+  isCommercialDisc: boolean,
+  ejsVision: EjsVisionState,
   ctx: AutoPlayAiContext,
   frame: number,
 ): { input: ControllerState; phase: AiPhase } {
   const empty: ControllerState = { mask: 0, lx: 0, ly: 0, rx: 0, ry: 0 };
 
+  // Commercial PS1 disc images (.bin / .iso / .chd / .pbp / .img / .cue) running on PCSX-ReARMed WASM
+  if (isCommercialDisc && activeGameId === 'custom-psx') {
+    if (!ejsVision.started) {
+      return { input: empty, phase: 'boot' };
+    }
+
+    ctx.discActiveFrame++;
+    const df = ctx.discActiveFrame;
+
+    // Wait briefly for PS1 BIOS / publisher logo splash
+    if (df < 180) {
+      return { input: empty, phase: 'boot' };
+    }
+
+    // Phase 1: Skip FMVs/logos and advance "PRESS START BUTTON" (US/PAL/JP compatible)
+    if (df < 540) {
+      const local = df - 180;
+      const step = local % 90;
+      let mask = 0;
+      if (step >= 8 && step < 18) mask = PS1Button.START;
+      else if (step >= 38 && step < 48) mask = PS1Button.CROSS;
+      else if (step >= 68 && step < 78) mask = PS1Button.CIRCLE;
+      return { input: { ...empty, mask }, phase: 'press_start' };
+    }
+
+    // Phase 2: Confirm default highlighted menu entry (e.g., ARCADE / NEW GAME / 1P START)
+    // Avoid moving cursor up/down so we don't drift into OPTION / GALLERY menus.
+    if (df < 760) {
+      const local = df - 540;
+      const step = local % 55;
+      let mask = 0;
+      if (step >= 10 && step < 20) mask = PS1Button.CROSS;
+      else if (step >= 30 && step < 40) mask = PS1Button.START;
+      else if (step >= 45 && step < 52) mask = PS1Button.CIRCLE;
+      return { input: { ...empty, mask }, phase: 'select_new_game' };
+    }
+
+    // Optional lightweight vision guard when WebGL/2D pixel readback is readable
+    if (ejsVision.visionReliable) {
+      if (ejsVision.meanLuma < 8) {
+        // Pure black loading / stage transition screen
+        return { input: empty, phase: 'boot' };
+      }
+
+      if (ctx.rematchCooldown > 0) {
+        ctx.rematchCooldown--;
+      }
+
+      if (ejsVision.motion < 2.2) {
+        ctx.stillFrames++;
+      } else {
+        ctx.stillFrames = Math.max(0, ctx.stillFrames - 3);
+      }
+
+      // If stuck on a static prompt, cutscene, Continue, or Game Over screen for ~3 seconds
+      if (ctx.stillFrames > 180 && ctx.rematchCooldown === 0) {
+        const pulse = df % 36;
+        let mask = 0;
+        if (pulse >= 4 && pulse < 14) mask = PS1Button.CROSS;
+        else if (pulse >= 20 && pulse < 28) mask = PS1Button.START;
+        if (ctx.stillFrames > 260) {
+          ctx.stillFrames = 0;
+          ctx.rematchCooldown = 120;
+        }
+        return { input: { ...empty, mask }, phase: 'rematch' };
+      }
+    }
+
+    // Phase 3: Active arcade gameplay controller (NO START spam so game never pauses)
+    // Tuned for run-and-gun / action games like Metal Slug X, platformers, shooters & fighters:
+    // - Strong RIGHT advance with tactical LEFT step-back, UP aim-up, and DOWN crouch
+    // - Rapid-fire SQUARE (primary weapon/attack)
+    // - Periodic CROSS (jump / accelerate) and CIRCLE (grenade / secondary) / R1 (special)
+    let mask = 0;
+    const moveCycle = df % 300;
+    if (moveCycle < 140) mask |= PS1Button.RIGHT;
+    else if (moveCycle < 176) mask |= PS1Button.RIGHT | PS1Button.UP;
+    else if (moveCycle < 210) mask |= PS1Button.LEFT;
+    else if (moveCycle < 245) mask |= PS1Button.DOWN;
+    else mask |= PS1Button.RIGHT;
+
+    // Rapid primary attack (Square)
+    if (df % 10 < 5) mask |= PS1Button.SQUARE;
+
+    // Rhythmic jump / accelerate (Cross)
+    const jumpCycle = df % 84;
+    if (jumpCycle >= 20 && jumpCycle < 34) mask |= PS1Button.CROSS;
+
+    // Periodic grenade / special / secondary (Circle & R1)
+    if (df % 135 >= 110 && df % 135 < 120) mask |= PS1Button.CIRCLE;
+    if (df % 210 >= 188 && df % 210 < 198) mask |= PS1Button.R1;
+
+    return { input: { ...empty, mask }, phase: 'playing' };
+  }
+
+  // Homebrew PS-X EXE running in native TypeScript MIPS R3000A core
   if (isCustomExe && activeGameId === 'custom-psx') {
     ctx.customFrame++;
     const cf = ctx.customFrame;
@@ -90,24 +204,20 @@ export function computeAutoPlayInput(
     if (cf < 320) {
       const local = cf - 200;
       let mask = 0;
-      if (local < 25) mask = 0;
-      else if (local >= 25 && local < 33) mask = PS1Button.DOWN;
-      else if (local >= 50 && local < 58) mask = PS1Button.UP;
-      else if (local >= 75 && local < 84) mask = PS1Button.CROSS;
-      else if (local >= 100 && local < 109) mask = PS1Button.START;
+      if (local >= 25 && local < 35) mask = PS1Button.CROSS;
+      else if (local >= 60 && local < 70) mask = PS1Button.START;
       return { input: { ...empty, mask }, phase: 'select_new_game' };
     }
 
     let mask = 0;
     const cycle = cf % 240;
-    if (cycle < 70) mask |= PS1Button.RIGHT;
-    else if (cycle < 140) mask |= PS1Button.LEFT;
-    else if (cycle < 190) mask |= PS1Button.UP;
+    if (cycle < 110) mask |= PS1Button.RIGHT;
+    else if (cycle < 160) mask |= PS1Button.LEFT;
+    else if (cycle < 200) mask |= PS1Button.UP;
     else mask |= PS1Button.DOWN;
 
-    if (cf % 18 < 6) mask |= PS1Button.CROSS;
-    if (cf % 60 >= 30 && cf % 60 < 38) mask |= PS1Button.SQUARE;
-    if (cf % 180 >= 172 && cf % 180 < 178) mask |= PS1Button.START;
+    if (cf % 14 < 6) mask |= PS1Button.SQUARE;
+    if (cf % 48 >= 20 && cf % 48 < 30) mask |= PS1Button.CROSS;
 
     return { input: { ...empty, mask }, phase: 'playing' };
   }

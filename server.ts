@@ -4,6 +4,22 @@ import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
+import { GoogleGenAI } from '@google/genai';
+
+const VALID_PS1_BUTTONS = new Set([
+  'UP', 'DOWN', 'LEFT', 'RIGHT',
+  'CROSS', 'CIRCLE', 'SQUARE', 'TRIANGLE',
+  'L1', 'R1', 'L2', 'R2', 'START', 'SELECT',
+]);
+
+function getGeminiClient(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) return null;
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -50,6 +66,8 @@ interface MultiplayerRoom {
   code: string;
   name: string;
   gameId: string;
+  customGameTitle?: string;
+  customGameSerial?: string;
   isPublic: boolean;
   hostClientId: string;
   players: Map<string, PlayerSeat>;
@@ -88,6 +106,8 @@ function serializeRoom(room: MultiplayerRoom) {
     code: room.code,
     name: room.name,
     gameId: room.gameId,
+    customGameTitle: room.customGameTitle,
+    customGameSerial: room.customGameSerial,
     isPublic: room.isPublic,
     hostClientId: room.hostClientId,
     players: Array.from(room.players.values()),
@@ -155,10 +175,145 @@ function removeClientFromRoom(session: ClientSession) {
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '2mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, activeRooms: rooms.size, connectedClients: clients.size });
+  });
+
+  app.post('/api/ai/step', async (req, res) => {
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        error: 'GEMINI_API_KEY belum terpasang di Settings > Secrets untuk mengaktifkan AI Vision.',
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      imageDataUrl?: unknown;
+      gameTitle?: unknown;
+      serial?: unknown;
+      lastNote?: unknown;
+    };
+
+    const rawUrl = typeof body.imageDataUrl === 'string' ? body.imageDataUrl : '';
+    const match = rawUrl.match(/^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/);
+    if (!match) {
+      res.status(400).json({ error: 'Format gambar frame tidak valid.' });
+      return;
+    }
+
+    const mimeType = match[1];
+    const base64Data = match[2];
+    if (base64Data.length > 1_500_000) {
+      res.status(400).json({ error: 'Ukuran gambar frame terlalu besar.' });
+      return;
+    }
+
+    const gameTitle = sanitizeText(body.gameTitle, 100) || 'PlayStation 1 Game';
+    const serial = sanitizeText(body.serial, 32) || '';
+    const lastNote = sanitizeText(body.lastNote, 120) || '';
+
+    try {
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        store: false,
+        system_instruction:
+          'Kamu adalah AI pemain PlayStation 1 (PS1) yang melihat screenshot live game. Analisis kondisi layar dengan tepat dan pilih tombol DualShock P1 terbaik agar permainan benar-benar sinkron dengan apa yang terlihat di layar.\n' +
+          '- Pada layar BIOS/loading hitam: jangan tekan tombol (buttons: [], durationMs: 600).\n' +
+          '- Pada layar judul / PRESS START / intro FMV: tekan START atau CROSS (tapMode: "tap").\n' +
+          '- Pada layar menu (mis. ARCADE / NEW GAME / 1P START): pastikan kursor di pilihan bermain utama, lalu tekan CROSS atau START (tapMode: "tap"). Jangan memilih OPTION/GALLERY/SOUND.\n' +
+          '- Pada layar Game Over / Continue: tekan CROSS atau START (tapMode: "tap").\n' +
+          '- Pada layar pause tidak sengaja: tekan START (tapMode: "tap").\n' +
+          '- Saat gameplay aktif (contoh Metal Slug X: SQUARE=tembak, CROSS=lompat, CIRCLE=granat, RIGHT/LEFT/UP/DOWN=gerak/bidik/jongkok): bereaksi nyata terhadap posisi musuh, peluru, jurang, rintangan, atau arah jalan! Jangan menekan START saat gameplay aktif.\n' +
+          '- Tulis field "note" singkat (maks 8 kata) dalam Bahasa Indonesia.',
+        input: [
+          {
+            type: 'image',
+            mime_type: mimeType,
+            data: base64Data,
+          },
+          {
+            type: 'text',
+            text: `Game: ${gameTitle}${serial ? ` (${serial})` : ''}.${lastNote ? ` Aksi sebelumnya: "${lastNote}".` : ''} Tentukan aksi controller PS1 berikutnya berdasarkan frame ini.`,
+          },
+        ],
+        generation_config: {
+          thinking_level: 'minimal',
+        },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              screenType: {
+                type: 'string',
+                enum: ['boot', 'title', 'menu', 'cutscene', 'gameplay', 'gameover', 'paused'],
+              },
+              buttons: {
+                type: 'array',
+                items: {
+                  type: 'string',
+                  enum: [
+                    'UP', 'DOWN', 'LEFT', 'RIGHT',
+                    'CROSS', 'CIRCLE', 'SQUARE', 'TRIANGLE',
+                    'L1', 'R1', 'L2', 'R2', 'START', 'SELECT',
+                  ],
+                },
+              },
+              tapMode: {
+                type: 'string',
+                enum: ['hold', 'tap', 'rapid'],
+              },
+              durationMs: {
+                type: 'integer',
+              },
+              note: {
+                type: 'string',
+              },
+            },
+            required: ['screenType', 'buttons', 'tapMode', 'durationMs', 'note'],
+          },
+        },
+      });
+
+      const rawText = interaction.output_text?.trim() || '';
+      const parsed = JSON.parse(rawText) as {
+        screenType?: string;
+        buttons?: unknown[];
+        tapMode?: string;
+        durationMs?: number;
+        note?: string;
+      };
+
+      const buttons = Array.isArray(parsed.buttons)
+        ? parsed.buttons
+            .map((b) => String(b).toUpperCase())
+            .filter((b) => VALID_PS1_BUTTONS.has(b))
+            .slice(0, 4)
+        : [];
+      const tapMode =
+        parsed.tapMode === 'tap' || parsed.tapMode === 'rapid' ? parsed.tapMode : 'hold';
+      const durationMs =
+        typeof parsed.durationMs === 'number'
+          ? Math.max(180, Math.min(1100, Math.round(parsed.durationMs)))
+          : 550;
+      const note = sanitizeText(parsed.note, 80) || 'AI membaca layar game';
+      const screenType = sanitizeText(parsed.screenType, 20) || 'gameplay';
+
+      res.json({ screenType, buttons, tapMode, durationMs, note });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal menghubungi layanan AI Vision.';
+      const status =
+        msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')
+          ? 429
+          : msg.includes('403') || msg.includes('API_KEY')
+          ? 403
+          : 500;
+      res.status(status).json({ error: msg });
+    }
   });
 
   app.get('/api/rooms', (_req, res) => {
@@ -168,6 +323,8 @@ async function startServer() {
         code: r.code,
         name: r.name,
         gameId: r.gameId,
+        customGameTitle: r.customGameTitle,
+        customGameSerial: r.customGameSerial,
         playerCount: r.players.size,
         portsOccupied: Array.from(r.players.values())
           .filter((p) => p.port === 1 || p.port === 2)
@@ -214,6 +371,10 @@ async function startServer() {
         removeClientFromRoom(session);
         const roomName = sanitizeText(msg.name, 48) || 'PSX Netplay Arena';
         const gameId = sanitizeText(msg.gameId, 32) || 'ridge-apex';
+        const customGameTitle =
+          gameId === 'custom-psx' ? sanitizeText(msg.customGameTitle, 100) || 'Imported PS1 Disc' : undefined;
+        const customGameSerial =
+          gameId === 'custom-psx' ? sanitizeText(msg.customGameSerial, 32) || undefined : undefined;
         const displayName = sanitizeText(msg.displayName, 40) || 'Player 1';
         const uid = sanitizeText(msg.uid, 128) || clientId;
         const isPublic = typeof msg.isPublic === 'boolean' ? msg.isPublic : true;
@@ -226,6 +387,8 @@ async function startServer() {
           code,
           name: roomName,
           gameId,
+          customGameTitle,
+          customGameSerial,
           isPublic,
           hostClientId: clientId,
           players: new Map(),
@@ -315,7 +478,35 @@ async function startServer() {
         const gameId = sanitizeText(msg.gameId, 32);
         if (!gameId) return;
         room.gameId = gameId;
+        if (gameId === 'custom-psx') {
+          room.customGameTitle = sanitizeText(msg.customGameTitle, 100) || room.customGameTitle || 'Imported PS1 Disc';
+          room.customGameSerial = sanitizeText(msg.customGameSerial, 32) || room.customGameSerial;
+        } else {
+          room.customGameTitle = undefined;
+          room.customGameSerial = undefined;
+        }
         broadcastToRoom(room, { type: 'room:state', room: serializeRoom(room) });
+        return;
+      }
+
+      if (type === 'stream:frame') {
+        if (room.hostClientId !== clientId) return;
+        const dataUrl = typeof msg.dataUrl === 'string' ? msg.dataUrl : '';
+        if (!dataUrl.startsWith('data:image/jpeg;base64,') || dataUrl.length > 160_000) return;
+        const payload = JSON.stringify({
+          type: 'stream:frame',
+          dataUrl,
+          gameTitle: sanitizeText(msg.gameTitle, 100) || room.customGameTitle || 'Imported PS1 Disc',
+          serial: sanitizeText(msg.serial, 32) || room.customGameSerial || '',
+          ts: Date.now(),
+        });
+        for (const [cid] of room.players) {
+          if (cid === clientId) continue;
+          const peer = clients.get(cid);
+          if (peer && peer.ws.readyState === WebSocket.OPEN && peer.ws.bufferedAmount < 262_144) {
+            peer.ws.send(payload);
+          }
+        }
         return;
       }
 

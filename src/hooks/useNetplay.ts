@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ControllerState, MultiplayerRoomState, SyncedSavePacket } from '../emulator/types';
 
+export interface RemoteStreamFrame {
+  dataUrl: string;
+  gameTitle: string;
+  serial: string;
+  ts: number;
+}
+
 interface UseNetplayOptions {
   onRemoteInput: (port: 1 | 2, input: ControllerState) => void;
   onRemoteSnapshot: (gameId: string, frame: number, stateData: Record<string, unknown>) => void;
@@ -22,6 +29,7 @@ export function useNetplay({
   const [myPort, setMyPort] = useState<1 | 2 | 0>(1);
   const [rttMs, setRttMs] = useState<number | null>(null);
   const [roomError, setRoomError] = useState<string | null>(null);
+  const [remoteStream, setRemoteStream] = useState<RemoteStreamFrame | null>(null);
 
   useEffect(() => {
     let closedByUnmount = false;
@@ -70,6 +78,7 @@ export function useNetplay({
         } else if (type === 'room:left') {
           setRoom(null);
           setMyPort(1);
+          setRemoteStream(null);
         } else if (type === 'room:error') {
           setRoomError(String(msg.message || 'Gagal terhubung ke room.'));
         } else if (type === 'input:remote') {
@@ -81,6 +90,16 @@ export function useNetplay({
             rx: 0,
             ry: 0,
           });
+        } else if (type === 'stream:frame') {
+          const dataUrl = typeof msg.dataUrl === 'string' ? msg.dataUrl : '';
+          if (dataUrl.startsWith('data:image/jpeg;base64,')) {
+            setRemoteStream({
+              dataUrl,
+              gameTitle: String(msg.gameTitle || 'Imported PS1 Disc'),
+              serial: String(msg.serial || ''),
+              ts: Number(msg.ts || Date.now()),
+            });
+          }
         } else if (type === 'sync:snapshot') {
           callbacksRef.current.onRemoteSnapshot(
             String(msg.gameId || ''),
@@ -136,9 +155,27 @@ export function useNetplay({
   }, []);
 
   const createRoom = useCallback(
-    (name: string, gameId: string, displayName: string, uid: string, isPublic = true) => {
+    (
+      name: string,
+      gameId: string,
+      displayName: string,
+      uid: string,
+      isPublic = true,
+      customGameTitle?: string,
+      customGameSerial?: string,
+    ) => {
       setRoomError(null);
-      send({ type: 'room:create', name, gameId, displayName, uid, isPublic });
+      setRemoteStream(null);
+      send({
+        type: 'room:create',
+        name,
+        gameId,
+        displayName,
+        uid,
+        isPublic,
+        customGameTitle,
+        customGameSerial,
+      });
     },
     [send],
   );
@@ -146,6 +183,7 @@ export function useNetplay({
   const joinRoom = useCallback(
     (code: string, displayName: string, uid: string) => {
       setRoomError(null);
+      setRemoteStream(null);
       send({ type: 'room:join', code, displayName, uid });
     },
     [send],
@@ -155,13 +193,26 @@ export function useNetplay({
     send({ type: 'room:leave' });
     setRoom(null);
     setMyPort(1);
+    setRemoteStream(null);
   }, [send]);
 
   const selectRoomGame = useCallback(
-    (gameId: string) => {
-      send({ type: 'room:select_game', gameId });
+    (gameId: string, customGameTitle?: string, customGameSerial?: string) => {
+      if (gameId !== 'custom-psx') {
+        setRemoteStream(null);
+      }
+      send({ type: 'room:select_game', gameId, customGameTitle, customGameSerial });
     },
     [send],
+  );
+
+  const sendStreamFrame = useCallback(
+    (dataUrl: string, gameTitle: string, serial: string) => {
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN || ws.bufferedAmount > 262_144) return;
+      ws.send(JSON.stringify({ type: 'stream:frame', dataUrl, gameTitle, serial }));
+    },
+    [],
   );
 
   const swapPlayerPort = useCallback(
@@ -226,12 +277,14 @@ export function useNetplay({
     hasTwoPlayers,
     rttMs,
     roomError,
+    remoteStream,
     createRoom,
     joinRoom,
     leaveRoom,
     selectRoomGame,
     swapPlayerPort,
     sendInputFrame,
+    sendStreamFrame,
     sendStateSnapshot,
     pushSaveToRoom,
     sendChat,

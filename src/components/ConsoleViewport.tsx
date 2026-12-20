@@ -1,9 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { getAiPhaseLabel, type AiPhase } from '../emulator/autoPlayAi';
+import type { InstalledBios } from '../emulator/biosStorage';
 import { BUILTIN_GAMES } from '../emulator/psxGamesEngine';
 import type { DiscMetadata, GameDefinition, MultiplayerRoomState } from '../emulator/types';
+import { EmulatorJsPlayer, type EjsCaptureFn } from './EmulatorJsPlayer';
+import type { RemoteStreamFrame } from '../hooks/useNetplay';
 import {
   Bot,
+  Cpu,
   Disc3,
   Download,
   Maximize2,
@@ -16,6 +20,7 @@ import {
   Share2,
   ShieldAlert,
   Square,
+  Trash2,
   Upload,
   Volume2,
   VolumeX,
@@ -25,6 +30,15 @@ interface ConsoleViewportProps {
   canvasRef: React.RefObject<HTMLCanvasElement | null>;
   activeGame: GameDefinition;
   mountedDisc: DiscMetadata | null;
+  mountedDiscFile: File | null;
+  installedBios: InstalledBios | null;
+  inputMask: number;
+  p2InputMask?: number;
+  captureBridgeRef?: React.MutableRefObject<EjsCaptureFn | null>;
+  remoteStreamFrame?: RemoteStreamFrame | null;
+  isHostStreamViewer?: boolean;
+  aiStatusNote?: string | null;
+  aiErrorNote?: string | null;
   isPaused: boolean;
   crtScanlines: boolean;
   widescreen: boolean;
@@ -52,17 +66,30 @@ interface ConsoleViewportProps {
   onOpenGameShark: () => void;
   onSelectBuiltinGame: (gameId: GameDefinition['id']) => void;
   onUploadDiscFile: (file: File) => void;
+  onInstallBiosFile: (file: File) => void;
+  onRemoveBios: () => void;
+  onEjectDisc: () => void;
   onQuickSaveCloud: () => void;
   onQuickLoadCloud: () => void;
   onSyncSaveToRoom: () => void;
   onSubmitLeaderboard: () => void;
   onOpenMultiplayer: () => void;
+  onEjsGameStarted?: () => void;
 }
 
 export const ConsoleViewport: React.FC<ConsoleViewportProps> = ({
   canvasRef,
   activeGame,
   mountedDisc,
+  mountedDiscFile,
+  installedBios,
+  inputMask,
+  p2InputMask = 0,
+  captureBridgeRef,
+  remoteStreamFrame = null,
+  isHostStreamViewer = false,
+  aiStatusNote = null,
+  aiErrorNote = null,
   isPaused,
   crtScanlines,
   widescreen,
@@ -90,13 +117,18 @@ export const ConsoleViewport: React.FC<ConsoleViewportProps> = ({
   onOpenGameShark,
   onSelectBuiltinGame,
   onUploadDiscFile,
+  onInstallBiosFile,
+  onRemoveBios,
+  onEjectDisc,
   onQuickSaveCloud,
   onQuickLoadCloud,
   onSyncSaveToRoom,
   onSubmitLeaderboard,
   onOpenMultiplayer,
+  onEjsGameStarted,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const biosInputRef = useRef<HTMLInputElement | null>(null);
   const fullscreenContainerRef = useRef<HTMLDivElement | null>(null);
   const [imgFailed, setImgFailed] = useState<Record<string, boolean>>({});
   const [dragOver, setDragOver] = useState(false);
@@ -104,6 +136,7 @@ export const ConsoleViewport: React.FC<ConsoleViewportProps> = ({
   const [isPseudoFullscreen, setIsPseudoFullscreen] = useState(false);
 
   const isFullscreenActive = isNativeFullscreen || isPseudoFullscreen;
+  const isCommercialDiscMode = Boolean(mountedDiscFile && mountedDisc && !mountedDisc.isExecutable);
 
   useEffect(() => {
     const onFullscreenChange = () => {
@@ -166,36 +199,71 @@ export const ConsoleViewport: React.FC<ConsoleViewportProps> = ({
             <div className="flex flex-wrap items-center justify-between gap-4 pb-3 mb-4 border-b border-white/10">
               <div>
                 <h1 className="text-lg font-display font-semibold text-white">
-                  {mountedDisc ? mountedDisc.fileName : activeGame.title}
+                  {isHostStreamViewer
+                    ? remoteStreamFrame?.gameTitle || room?.customGameTitle || 'Imported PS1 Disc'
+                    : mountedDisc
+                    ? mountedDisc.fileName
+                    : activeGame.title}
                 </h1>
                 <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400 mt-0.5 font-mono">
-                  <span>{mountedDisc ? mountedDisc.serial : activeGame.serial}</span>
+                  <span>
+                    {isHostStreamViewer
+                      ? remoteStreamFrame?.serial || room?.customGameSerial || 'STREAM-2P'
+                      : mountedDisc
+                      ? mountedDisc.serial
+                      : activeGame.serial}
+                  </span>
                   <span aria-hidden="true">·</span>
-                  <span>{mountedDisc ? mountedDisc.region : activeGame.region}</span>
+                  <span>
+                    {isHostStreamViewer
+                      ? myPort === 0
+                        ? 'Spectator Live Stream'
+                        : `Host Stream · Port ${myPort}`
+                      : mountedDisc
+                      ? mountedDisc.region
+                      : activeGame.region}
+                  </span>
                   <span aria-hidden="true">·</span>
-                  <span>{fps} FPS</span>
-                  <span aria-hidden="true">·</span>
-                  <span>320×240</span>
+                  <span>
+                    {isHostStreamViewer
+                      ? `Room ${room?.code || ''}`
+                      : isCommercialDiscMode
+                      ? 'PCSX-ReARMed WASM'
+                      : `${fps} FPS · 320×240`}
+                  </span>
                 </div>
               </div>
 
               <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={onTogglePause}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-[#1C202B] hover:bg-[#252A38] border border-white/10 text-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
-                >
-                  {isPaused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
-                  <span>{isPaused ? 'Lanjut' : 'Jeda'}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={onResetConsole}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-[#1C202B] hover:bg-[#252A38] border border-white/10 text-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  <span>Reset</span>
-                </button>
+                {isCommercialDiscMode ? (
+                  <button
+                    type="button"
+                    onClick={onEjectDisc}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-[#1C202B] hover:bg-[#252A38] border border-white/10 text-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Keluarkan Disc</span>
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={onTogglePause}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-[#1C202B] hover:bg-[#252A38] border border-white/10 text-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                    >
+                      {isPaused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+                      <span>{isPaused ? 'Lanjut' : 'Jeda'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onResetConsole}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-[#1C202B] hover:bg-[#252A38] border border-white/10 text-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Reset</span>
+                    </button>
+                  </>
+                )}
               </div>
             </div>
 
@@ -303,20 +371,82 @@ export const ConsoleViewport: React.FC<ConsoleViewportProps> = ({
                       : 'w-full h-full relative'
                   }
                 >
-                  <canvas
-                    ref={canvasRef}
-                    width={320}
-                    height={240}
-                    className="w-full h-full pixelated block"
-                  />
-                  {crtScanlines && (
-                    <div className="pointer-events-none absolute inset-0 psx-crt-scanlines psx-crt-vignette" />
+                  {isCommercialDiscMode && mountedDiscFile ? (
+                    <EmulatorJsPlayer
+                      gameFile={mountedDiscFile}
+                      bios={installedBios}
+                      inputMask={inputMask}
+                      p2InputMask={p2InputMask}
+                      aspectClass={widescreen ? 'aspect-video' : 'aspect-[4/3]'}
+                      captureBridgeRef={captureBridgeRef}
+                      onGameStarted={onEjsGameStarted}
+                    />
+                  ) : isHostStreamViewer ? (
+                    remoteStreamFrame ? (
+                      <>
+                        <img
+                          src={remoteStreamFrame.dataUrl}
+                          alt={remoteStreamFrame.gameTitle}
+                          className="w-full h-full object-contain pixelated block bg-black select-none"
+                          draggable={false}
+                        />
+                        {crtScanlines && (
+                          <div className="pointer-events-none absolute inset-0 psx-crt-scanlines psx-crt-vignette" />
+                        )}
+                      </>
+                    ) : (
+                      <div className="w-full h-full flex flex-col items-center justify-center gap-2 bg-black px-6 text-center">
+                        <Disc3 className="w-7 h-7 text-[#4C6EF5] animate-spin" />
+                        <p className="text-sm font-medium text-white">
+                          Menunggu siaran layar dari Host (Port 1)...
+                        </p>
+                        <p className="text-xs text-slate-400 max-w-sm">
+                          Host menjalankan {room?.customGameTitle || 'disc PS1 impor'}. Kontroler Port {myPort || 2} Anda akan langsung tersambung begitu siaran dimulai.
+                        </p>
+                      </div>
+                    )
+                  ) : (
+                    <>
+                      <canvas
+                        ref={canvasRef}
+                        width={320}
+                        height={240}
+                        className="w-full h-full pixelated block"
+                      />
+                      {crtScanlines && (
+                        <div className="pointer-events-none absolute inset-0 psx-crt-scanlines psx-crt-vignette" />
+                      )}
+                    </>
                   )}
                 </div>
               </div>
 
               {isFullscreenActive && renderController?.(true)}
             </div>
+
+            {isCommercialDiscMode && (
+              <div className="mt-3 px-3.5 py-2.5 bg-[#12151C] border border-white/10 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="min-w-0">
+                  {installedBios ? (
+                    <span className="text-emerald-300 font-mono">
+                      BIOS Retail Aktif: {installedBios.model} ({installedBios.fileName} · {Math.round(installedBios.fileSize / 1024)} KB)
+                    </span>
+                  ) : (
+                    <span className="text-amber-300">
+                      BIOS: Mode HLE bawaan. Install BIOS retail PS1 (.bin) jika game gagal boot.
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => biosInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#1C202B] hover:bg-[#252A38] border border-white/10 text-white rounded-md transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Cpu className="w-3.5 h-3.5 text-[#4C6EF5]" />
+                  <span>{installedBios ? 'Ganti BIOS' : 'Install BIOS (.bin)'}</span>
+                </button>
+              </div>
+            )}
 
             {/* Emulator Action Toolbar */}
             <div className="mt-4 pt-4 border-t border-white/10 flex flex-wrap items-center justify-between gap-3">
@@ -473,8 +603,12 @@ export const ConsoleViewport: React.FC<ConsoleViewportProps> = ({
             </div>
 
             {aiAutoPlay ? (
-              <div className="flex flex-wrap items-center gap-3 font-mono text-emerald-300">
-                <span>{getAiPhaseLabel(aiPhase)}</span>
+              <div className="flex flex-wrap items-center gap-2.5 font-mono text-emerald-300">
+                <span>
+                  {isCommercialDiscMode
+                    ? aiStatusNote || 'AI Vision: Menganalisis layar game...'
+                    : getAiPhaseLabel(aiPhase)}
+                </span>
                 {room && (
                   <>
                     <span className="text-slate-500" aria-hidden="true">·</span>
@@ -482,6 +616,8 @@ export const ConsoleViewport: React.FC<ConsoleViewportProps> = ({
                   </>
                 )}
               </div>
+            ) : aiErrorNote ? (
+              <span className="text-xs text-amber-300 font-mono">{aiErrorNote}</span>
             ) : room ? (
               <div className="flex flex-wrap items-center gap-3 font-mono text-slate-300">
                 <span>Room {room.code}</span>
@@ -500,8 +636,74 @@ export const ConsoleViewport: React.FC<ConsoleViewportProps> = ({
           {!isFullscreenActive && renderController?.(false)}
         </div>
 
-        {/* Right: Disc Tray, ROM/ISO/EXE Loader & Built-in Library */}
+        {/* Right: Disc Tray, BIOS Manager, ROM/ISO/EXE Loader & Built-in Library */}
         <aside className="xl:col-span-4 space-y-4">
+          {/* BIOS PlayStation 1 Manager */}
+          <div className="bg-[#161922] border border-white/10 rounded-xl p-5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Cpu className="w-4 h-4 text-[#4C6EF5]" />
+                <h2 className="text-sm font-semibold text-white">BIOS PlayStation 1</h2>
+              </div>
+              <span
+                className={`text-xs font-mono ${
+                  installedBios ? 'text-emerald-400' : 'text-amber-400'
+                }`}
+              >
+                {installedBios ? 'Terpasang' : 'HLE Bawaan'}
+              </span>
+            </div>
+
+            {installedBios ? (
+              <div className="p-3 bg-[#12151C] border border-emerald-500/30 rounded-lg space-y-1 text-xs">
+                <div className="font-semibold text-white truncate">{installedBios.fileName}</div>
+                <div className="font-mono text-slate-400">
+                  {installedBios.model} · {installedBios.region} · {Math.round(installedBios.fileSize / 1024)} KB
+                </div>
+                <div className="font-mono text-[11px] text-slate-500">
+                  SHA-256: {installedBios.sha256Short}...
+                </div>
+              </div>
+            ) : (
+              <p className="text-xs text-slate-400 leading-relaxed">
+                Core PCSX-ReARMed otomatis memakai HLE BIOS bawaan. Untuk kompatibilitas penuh game komersial `.bin`/`.iso`/`.chd` (seperti Metal Slug X), install file BIOS retail Anda (`SCPH1001.BIN` / `SCPH5501.BIN` / `SCPH5502.BIN`, 512 KB).
+              </p>
+            )}
+
+            <input
+              ref={biosInputRef}
+              type="file"
+              accept=".bin,.rom,.BIN,.ROM"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) onInstallBiosFile(file);
+                e.target.value = '';
+              }}
+            />
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => biosInputRef.current?.click()}
+                className="flex-1 inline-flex items-center justify-center gap-2 px-3.5 py-2.5 min-h-[42px] text-xs font-medium bg-[#3B5BDB] hover:bg-[#4C6EF5] text-white rounded-lg transition-colors"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                <span>{installedBios ? 'Ganti BIOS (.bin)' : 'Install BIOS Manual (.bin)'}</span>
+              </button>
+              {installedBios && (
+                <button
+                  type="button"
+                  onClick={onRemoveBios}
+                  aria-label="Hapus BIOS"
+                  className="min-h-[42px] min-w-[42px] flex items-center justify-center bg-[#1C202B] hover:bg-red-600 border border-white/10 text-slate-300 hover:text-white rounded-lg transition-colors"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+          </div>
+
           {/* Disc / ROM Loader */}
           <div
             onDragOver={(e) => {
@@ -522,17 +724,17 @@ export const ConsoleViewport: React.FC<ConsoleViewportProps> = ({
             <div className="flex items-center justify-between gap-3 mb-2">
               <div className="flex items-center gap-2">
                 <Disc3 className="w-4 h-4 text-[#4C6EF5]" />
-                <h2 className="text-sm font-semibold text-white">Muat ROM / ISO / PS-X EXE</h2>
+                <h2 className="text-sm font-semibold text-white">Muat ROM / BIN / CHD / EXE</h2>
               </div>
               <Monitor className="w-4 h-4 text-slate-500" />
             </div>
             <p className="text-xs text-slate-400 leading-relaxed mb-4">
-              Seret atau pilih file PlayStation 1 (`.exe` homebrew, `.iso`, atau `.bin`) untuk mengekstrak `SYSTEM.CNF` dan mengeksekusinya pada CPU MIPS R3000A.
+              Pilih file game PlayStation 1 (`.bin`, `.chd`, `.iso`, `.pbp`, `.zip`, `.cue`, `.img`, atau `.exe` homebrew). Game komersial otomatis dijalankan di core WebAssembly PCSX-ReARMed. Format `.chd` atau `.zip` (berisi `.bin` + `.cue`) paling stabil untuk multi-track.
             </p>
             <input
               ref={fileInputRef}
               type="file"
-              accept=".exe,.iso,.bin,.img"
+              accept=".exe,.iso,.bin,.img,.chd,.pbp,.cue,.zip,.m3u"
               className="hidden"
               onChange={(e) => {
                 const file = e.target.files?.[0];
@@ -543,10 +745,10 @@ export const ConsoleViewport: React.FC<ConsoleViewportProps> = ({
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-medium bg-[#1C202B] hover:bg-[#252A38] border border-white/10 text-white rounded-lg transition-colors"
+              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[42px] text-xs font-medium bg-[#1C202B] hover:bg-[#252A38] border border-white/10 text-white rounded-lg transition-colors"
             >
               <Upload className="w-3.5 h-3.5" />
-              <span>Pilih File Disc / EXE</span>
+              <span>Pilih File Disc / ROM / EXE</span>
             </button>
           </div>
 

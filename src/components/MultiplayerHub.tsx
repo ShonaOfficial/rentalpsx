@@ -24,6 +24,8 @@ interface PublicRoomSummary {
   code: string;
   name: string;
   gameId: string;
+  customGameTitle?: string;
+  customGameSerial?: string;
   playerCount: number;
   portsOccupied: Array<{ port: 1 | 2; displayName: string }>;
   createdAt: number;
@@ -41,10 +43,21 @@ interface MultiplayerHubProps {
   sharedSaves: SharedRoomSave[];
   leaderboard: LeaderboardRecord[];
   incomingSyncPacket: SyncedSavePacket | null;
-  onCreateRoom: (name: string, gameId: string, isPublic: boolean) => void;
+  activeImportedGame: { title: string; serial: string } | null;
+  onCreateRoom: (
+    name: string,
+    gameId: string,
+    isPublic: boolean,
+    customGameTitle?: string,
+    customGameSerial?: string,
+  ) => void;
   onJoinRoom: (code: string) => void;
   onLeaveRoom: () => void;
-  onSelectRoomGame: (gameId: GameDefinition['id']) => void;
+  onSelectRoomGame: (
+    gameId: GameDefinition['id'],
+    customGameTitle?: string,
+    customGameSerial?: string,
+  ) => void;
   onSwapPort: (clientId: string, port: 1 | 2 | 0) => void;
   onPushSaveToRoom: () => void;
   onApplySyncedSave: (packet: SyncedSavePacket) => void;
@@ -65,6 +78,7 @@ export const MultiplayerHub: React.FC<MultiplayerHubProps> = ({
   sharedSaves,
   leaderboard,
   incomingSyncPacket,
+  activeImportedGame,
   onCreateRoom,
   onJoinRoom,
   onLeaveRoom,
@@ -77,12 +91,22 @@ export const MultiplayerHub: React.FC<MultiplayerHubProps> = ({
   onGoToConsole,
 }) => {
   const [newRoomName, setNewRoomName] = useState(`${playerDisplayName} Arena`);
-  const [selectedGameId, setSelectedGameId] = useState<GameDefinition['id']>('ridge-apex');
+  const [selectedGameId, setSelectedGameId] = useState<GameDefinition['id']>(
+    activeImportedGame ? 'custom-psx' : 'ridge-apex',
+  );
   const [joinCode, setJoinCode] = useState('');
   const [chatInput, setChatInput] = useState('');
   const [publicRooms, setPublicRooms] = useState<PublicRoomSummary[]>([]);
   const [loadingRooms, setLoadingRooms] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
+
+  useEffect(() => {
+    if (activeImportedGame) {
+      setSelectedGameId('custom-psx');
+    } else if (selectedGameId === 'custom-psx') {
+      setSelectedGameId('ridge-apex');
+    }
+  }, [activeImportedGame, selectedGameId]);
 
   const fetchPublicRooms = useCallback(async () => {
     setLoadingRooms(true);
@@ -164,14 +188,31 @@ export const MultiplayerHub: React.FC<MultiplayerHubProps> = ({
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
             {/* Players & Controller Ports */}
             <div className="lg:col-span-6 space-y-4">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-sm font-semibold text-white">Pemain & Port Controller</h3>
                 {isHost && (
                   <select
                     value={room.gameId}
-                    onChange={(e) => onSelectRoomGame(e.target.value as GameDefinition['id'])}
-                    className="bg-[#12151C] border border-white/10 text-xs text-white rounded-lg px-3 py-1.5 focus:outline-none focus:border-[#4C6EF5]"
+                    onChange={(e) => {
+                      const nextId = e.target.value as GameDefinition['id'];
+                      if (nextId === 'custom-psx' && activeImportedGame) {
+                        onSelectRoomGame(nextId, activeImportedGame.title, activeImportedGame.serial);
+                      } else {
+                        onSelectRoomGame(nextId);
+                      }
+                    }}
+                    className="bg-[#12151C] border border-white/10 text-xs text-white rounded-lg px-3 py-1.5 focus:outline-none focus:border-[#4C6EF5] max-w-[260px]"
                   >
+                    {activeImportedGame && (
+                      <option value="custom-psx">
+                        {activeImportedGame.title} ({activeImportedGame.serial})
+                      </option>
+                    )}
+                    {!activeImportedGame && room.gameId === 'custom-psx' && (
+                      <option value="custom-psx">
+                        {room.customGameTitle || 'Imported PS1 Disc'} ({room.customGameSerial || 'DISC'})
+                      </option>
+                    )}
                     {BUILTIN_GAMES.map((g) => (
                       <option key={g.id} value={g.id}>
                         {g.title} ({g.serial})
@@ -180,6 +221,16 @@ export const MultiplayerHub: React.FC<MultiplayerHubProps> = ({
                   </select>
                 )}
               </div>
+
+              {room.gameId === 'custom-psx' && (
+                <div className="bg-[#12151C] border border-[#4C6EF5]/30 rounded-lg px-3.5 py-2.5 text-xs text-slate-300 leading-relaxed">
+                  Mode <span className="text-white font-medium">Live 2P Stream</span> aktif untuk{' '}
+                  <span className="text-white font-mono">
+                    {room.customGameTitle || activeImportedGame?.title || 'disc PS1 impor'}
+                  </span>
+                  : layar Host disiarkan otomatis ke Player 2, dan kontroler Player 2 langsung terhubung ke <span className="text-white font-mono">Port 2</span> emulator Host.
+                </div>
+              )}
 
               <div className="space-y-2.5">
                 {room.players.map((p) => (
@@ -316,6 +367,11 @@ export const MultiplayerHub: React.FC<MultiplayerHubProps> = ({
                   onChange={(e) => setSelectedGameId(e.target.value as GameDefinition['id'])}
                   className="w-full bg-[#12151C] border border-white/10 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-[#4C6EF5]"
                 >
+                  {activeImportedGame && (
+                    <option value="custom-psx">
+                      {activeImportedGame.title} ({activeImportedGame.serial}) · Live 2P
+                    </option>
+                  )}
                   {BUILTIN_GAMES.map((g) => (
                     <option key={g.id} value={g.id}>
                       {g.title} · {g.genre}
@@ -327,7 +383,19 @@ export const MultiplayerHub: React.FC<MultiplayerHubProps> = ({
               <button
                 type="button"
                 disabled={!wsConnected}
-                onClick={() => onCreateRoom(newRoomName, selectedGameId, true)}
+                onClick={() => {
+                  if (selectedGameId === 'custom-psx' && activeImportedGame) {
+                    onCreateRoom(
+                      newRoomName,
+                      'custom-psx',
+                      true,
+                      activeImportedGame.title,
+                      activeImportedGame.serial,
+                    );
+                  } else {
+                    onCreateRoom(newRoomName, selectedGameId, true);
+                  }
+                }}
                 className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium bg-[#3B5BDB] hover:bg-[#4C6EF5] disabled:opacity-50 text-white rounded-lg transition-colors"
               >
                 <Plus className="w-4 h-4" />
@@ -388,8 +456,8 @@ export const MultiplayerHub: React.FC<MultiplayerHubProps> = ({
                   <div key={r.code} className="py-3.5 flex items-center justify-between gap-4">
                     <div className="min-w-0">
                       <div className="text-sm font-semibold text-white truncate">{r.name}</div>
-                      <div className="text-xs font-mono text-slate-400 mt-0.5">
-                        {r.code} · {r.gameId} · {r.playerCount} pemain
+                      <div className="text-xs font-mono text-slate-400 mt-0.5 truncate">
+                        {r.code} · {r.gameId === 'custom-psx' ? r.customGameTitle || 'Imported PS1 Disc' : r.gameId} · {r.playerCount} pemain
                       </div>
                     </div>
                     <button

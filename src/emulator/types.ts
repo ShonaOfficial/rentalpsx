@@ -142,6 +142,8 @@ export interface MultiplayerRoomState {
   code: string;
   name: string;
   gameId: string;
+  customGameTitle?: string;
+  customGameSerial?: string;
   isPublic: boolean;
   hostClientId: string;
   players: PlayerSeat[];

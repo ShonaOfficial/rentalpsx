@@ -3,6 +3,7 @@ import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebas
 import { auth, googleProvider } from './firebase';
 import { TopBar, type AppTab } from './components/TopBar';
 import { ConsoleViewport } from './components/ConsoleViewport';
+import type { EjsCaptureFn } from './components/EmulatorJsPlayer';
 import { DualShockController } from './components/DualShockController';
 import { MultiplayerHub } from './components/MultiplayerHub';
 import { MemoryCardManager } from './components/MemoryCardManager';
@@ -13,6 +14,7 @@ import {
   createAutoPlayAiContext,
   resetAutoPlayAiContext,
   type AiPhase,
+  type EjsVisionState,
 } from './emulator/autoPlayAi';
 import {
   applyGameSharkToMips,
@@ -21,7 +23,17 @@ import {
   saveStoredGameShark,
   type GameSharkCheat,
 } from './emulator/gameShark';
-import { parsePlayStationFile } from './emulator/discAndExeParser';
+import {
+  clearStoredBios,
+  inspectBiosFile,
+  loadStoredBios,
+  saveStoredBios,
+  type InstalledBios,
+} from './emulator/biosStorage';
+import {
+  inspectPlayStationFile,
+  isCommercialDiscExtension,
+} from './emulator/discAndExeParser';
 import {
   base64ToUint8,
   createBlankMemoryCard,
@@ -85,6 +97,23 @@ const KEY_TO_PS1: Record<string, PS1Button> = {
   ShiftRight: PS1Button.SELECT,
 };
 
+const NAME_TO_PS1: Record<string, PS1Button> = {
+  UP: PS1Button.UP,
+  DOWN: PS1Button.DOWN,
+  LEFT: PS1Button.LEFT,
+  RIGHT: PS1Button.RIGHT,
+  CROSS: PS1Button.CROSS,
+  CIRCLE: PS1Button.CIRCLE,
+  SQUARE: PS1Button.SQUARE,
+  TRIANGLE: PS1Button.TRIANGLE,
+  L1: PS1Button.L1,
+  R1: PS1Button.R1,
+  L2: PS1Button.L2,
+  R2: PS1Button.R2,
+  START: PS1Button.START,
+  SELECT: PS1Button.SELECT,
+};
+
 function serializeEngineState(engine: EmulatorEngineState): Record<string, unknown> {
   if (engine.gameId === 'ridge-apex') {
     return { gameId: engine.gameId, frame: engine.frame, ridge: { ...engine.ridge } };
@@ -133,6 +162,8 @@ export default function App() {
   // Emulator display & audio state
   const [activeGameId, setActiveGameId] = useState<GameDefinition['id']>('ridge-apex');
   const [mountedDisc, setMountedDisc] = useState<DiscMetadata | null>(null);
+  const [mountedDiscFile, setMountedDiscFile] = useState<File | null>(null);
+  const [installedBios, setInstalledBios] = useState<InstalledBios | null>(null);
   const [isPaused, setIsPaused] = useState(false);
   const [crtScanlines, setCrtScanlines] = useState(true);
   const [widescreen, setWidescreen] = useState(false);
@@ -142,6 +173,9 @@ export default function App() {
   const [showGameSharkDrawer, setShowGameSharkDrawer] = useState(false);
   const [aiAutoPlay, setAiAutoPlay] = useState(false);
   const [aiPhase, setAiPhase] = useState<AiPhase>('off');
+  const [aiStatusNote, setAiStatusNote] = useState<string | null>(null);
+  const [aiErrorNote, setAiErrorNote] = useState<string | null>(null);
+  const [ejsStarted, setEjsStarted] = useState(false);
   const [gsState, setGsState] = useState<{ masterEnabled: boolean; cheats: GameSharkCheat[] }>(() =>
     loadStoredGameShark(),
   );
@@ -151,6 +185,7 @@ export default function App() {
   // Controller states
   const [uiLocalMask, setUiLocalMask] = useState(0);
   const [uiRemoteMask, setUiRemoteMask] = useState(0);
+  const [uiP2Mask, setUiP2Mask] = useState(0);
   const [physicalGamepadName, setPhysicalGamepadName] = useState<string | null>(null);
 
   // Memory Cards & Cloud Data
@@ -183,22 +218,47 @@ export default function App() {
   const aiEnabledRef = useRef(false);
   const aiCtxRef = useRef(createAutoPlayAiContext());
   const aiLastPhaseRef = useRef<AiPhase>('off');
+  const aiVisionMaskRef = useRef(0);
+  const aiLastNoteRef = useRef('');
+  const ejsCaptureRef = useRef<EjsCaptureFn | null>(null);
+  const ejsVisionRef = useRef<EjsVisionState>({
+    started: false,
+    meanLuma: 0,
+    motion: 0,
+    visionReliable: false,
+  });
 
   useEffect(() => {
     aiEnabledRef.current = aiAutoPlay;
     if (!aiAutoPlay) {
       aiLastPhaseRef.current = 'off';
+      aiVisionMaskRef.current = 0;
       setAiPhase('off');
+      setAiStatusNote(null);
     } else {
+      setAiErrorNote(null);
       resetAutoPlayAiContext(aiCtxRef.current);
+      aiLastNoteRef.current = '';
     }
-  }, [aiAutoPlay]);
+  }, [aiAutoPlay, mountedDiscFile]);
 
   useEffect(() => {
     gsMasterRef.current = gsState.masterEnabled;
     gsCheatsRef.current = gsState.cheats;
     saveStoredGameShark(gsState.masterEnabled, gsState.cheats);
   }, [gsState]);
+
+  useEffect(() => {
+    let active = true;
+    void loadStoredBios().then((bios) => {
+      if (active && bios) {
+        setInstalledBios(bios);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setStatusBanner(msg);
@@ -209,8 +269,12 @@ export default function App() {
 
   // Netplay Hook
   const handleRemoteInput = useCallback((port: 1 | 2, input: ControllerState) => {
-    if (port === 1) remoteP1Ref.current = input;
-    else remoteP2Ref.current = input;
+    if (port === 1) {
+      remoteP1Ref.current = input;
+    } else {
+      remoteP2Ref.current = input;
+      setUiP2Mask((prev) => (prev === input.mask ? prev : input.mask));
+    }
     setUiRemoteMask(input.mask);
   }, []);
 
@@ -239,14 +303,17 @@ export default function App() {
     const gId = netplay.room.gameId as GameDefinition['id'];
     if (
       (gId === 'ridge-apex' || gId === 'cyber-strikers' || gId === 'valkyrie-grid') &&
-      gId !== activeGameId
+      gId !== activeGameId &&
+      !mountedDiscFile
     ) {
       setMountedDisc(null);
+      setMountedDiscFile(null);
+      setEjsStarted(false);
       setActiveGameId(gId);
       engineRef.current = createInitialEngineState(gId);
       psxSound.playBootChime();
     }
-  }, [netplay.room?.gameId, activeGameId]);
+  }, [netplay.room?.gameId, activeGameId, mountedDiscFile]);
 
   // Firebase Auth & Firestore Subscriptions
   useEffect(() => {
@@ -403,19 +470,31 @@ export default function App() {
       while (accumulator >= STEP_MS) {
         accumulator -= STEP_MS;
 
+        const isCommercialDiscActive = Boolean(
+          mountedDiscFile && mountedDisc && !mountedDisc.isExecutable && activeGameId === 'custom-psx',
+        );
+
         if (aiEnabledRef.current) {
-          const aiResult = computeAutoPlayInput(
-            engineRef.current,
-            activeGameId,
-            Boolean(mountedDisc?.isExecutable),
-            aiCtxRef.current,
-            engineRef.current.frame,
-          );
-          localInput = aiResult.input;
-          localMask = aiResult.input.mask;
-          if (aiLastPhaseRef.current !== aiResult.phase) {
-            aiLastPhaseRef.current = aiResult.phase;
-            setAiPhase(aiResult.phase);
+          if (isCommercialDiscActive) {
+            // Driven by live screen-aware Gemini Vision AI loop (/api/ai/step)
+            localMask = aiVisionMaskRef.current;
+            localInput = { mask: localMask, lx: 0, ly: 0, rx: 0, ry: 0 };
+          } else {
+            const aiResult = computeAutoPlayInput(
+              engineRef.current,
+              activeGameId,
+              Boolean(mountedDisc?.isExecutable),
+              false,
+              ejsVisionRef.current,
+              aiCtxRef.current,
+              engineRef.current.frame,
+            );
+            localInput = aiResult.input;
+            localMask = aiResult.input.mask;
+            if (aiLastPhaseRef.current !== aiResult.phase) {
+              aiLastPhaseRef.current = aiResult.phase;
+              setAiPhase(aiResult.phase);
+            }
           }
         } else {
           localMask = manualMask;
@@ -448,9 +527,9 @@ export default function App() {
         }
         prevStartPressedRef.current = startNow;
 
-        // Send local input to netplay room if changed or active
+        // Send local input to netplay room whenever button state changes
         if (netplay.room && netplay.myPort !== 0) {
-          if (localMask !== lastSentInputMaskRef.current || localMask !== 0) {
+          if (localMask !== lastSentInputMaskRef.current) {
             netplay.sendInputFrame(localInput, engineRef.current.frame);
             lastSentInputMaskRef.current = localMask;
           }
@@ -461,7 +540,9 @@ export default function App() {
         const p2: ControllerState =
           netplay.room && netplay.myPort === 2 ? localInput : remoteP2Ref.current;
 
-        if (mountedDisc?.isExecutable && activeGameId === 'custom-psx') {
+        if (isCommercialDiscActive) {
+          // Commercial PS1 disc executes inside PCSX-ReARMed WASM iframe (inputs bridged via postMessage)
+        } else if (mountedDisc?.isExecutable && activeGameId === 'custom-psx') {
           mipsRef.current.setControllerMasks(p1.mask, p2.mask);
           mipsRef.current.stepFrame(18000);
           if (gsMasterRef.current) {
@@ -524,13 +605,212 @@ export default function App() {
 
     rafId = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(rafId);
-  }, [activeGameId, mountedDisc, activeTab, netplay.room, netplay.myPort, netplay.isHost, netplay.hasTwoPlayers, netplay.sendInputFrame, netplay.sendStateSnapshot]);
+  }, [activeGameId, mountedDisc, mountedDiscFile, activeTab, netplay.room, netplay.myPort, netplay.isHost, netplay.hasTwoPlayers, netplay.sendInputFrame, netplay.sendStateSnapshot]);
+
+  // Live Gemini Vision AI loop for imported commercial PS1 discs (.bin/.iso/.chd)
+  const isCommercialDiscMounted = Boolean(
+    mountedDiscFile && mountedDisc && !mountedDisc.isExecutable && activeGameId === 'custom-psx',
+  );
+
+  useEffect(() => {
+    if (!aiAutoPlay || !isCommercialDiscMounted) return;
+    let cancelled = false;
+    let blankStreak = 0;
+
+    const sleep = (ms: number) => new Promise<void>((r) => window.setTimeout(r, ms));
+
+    const runLoop = async () => {
+      setAiStatusNote('AI Vision: Menunggu game siap...');
+      while (!cancelled) {
+        if (!ejsStarted || !ejsCaptureRef.current) {
+          await sleep(450);
+          continue;
+        }
+
+        const cap = await ejsCaptureRef.current(0.65);
+        if (cancelled) break;
+
+        if (!cap.dataUrl || cap.error) {
+          blankStreak++;
+          if (blankStreak >= 6) {
+            const msg =
+              'Browser tidak mengizinkan pembacaan layar WebGL emulator untuk AI Vision.';
+            setAiErrorNote(msg);
+            showToast(msg);
+            setAiAutoPlay(false);
+            break;
+          }
+          await sleep(500);
+          continue;
+        }
+
+        if (cap.meanLuma < 3) {
+          blankStreak++;
+          aiVisionMaskRef.current = 0;
+          setAiStatusNote('AI Vision: Layar transisi / loading...');
+          if (blankStreak >= 10) {
+            const msg =
+              'Layar emulator terbaca hitam terus (WebGL tidak mengizinkan tangkapan frame).';
+            setAiErrorNote(msg);
+            showToast(msg);
+            setAiAutoPlay(false);
+            break;
+          }
+          await sleep(600);
+          continue;
+        }
+        blankStreak = 0;
+
+        setAiStatusNote(
+          aiLastNoteRef.current
+            ? `AI Vision: ${aiLastNoteRef.current}`
+            : 'AI Vision: Membaca layar game...',
+        );
+
+        let decision: {
+          screenType: string;
+          buttons: string[];
+          tapMode: 'hold' | 'tap' | 'rapid';
+          durationMs: number;
+          note: string;
+        };
+
+        try {
+          const res = await fetch('/api/ai/step', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              imageDataUrl: cap.dataUrl,
+              gameTitle: mountedDisc?.fileName || 'Imported PS1 Disc',
+              serial: mountedDisc?.serial || '',
+              lastNote: aiLastNoteRef.current,
+            }),
+          });
+          const data = (await res.json()) as typeof decision & { error?: string };
+          if (!res.ok) {
+            throw new Error(data.error || `AI Vision gagal (${res.status}).`);
+          }
+          decision = data;
+        } catch (err) {
+          if (cancelled) break;
+          const msg = err instanceof Error ? err.message : 'Gagal menghubungi AI Vision.';
+          setAiErrorNote(msg);
+          showToast(msg);
+          setAiAutoPlay(false);
+          break;
+        }
+
+        if (cancelled) break;
+
+        let combinedMask = 0;
+        let dirMask = 0;
+        let actionMask = 0;
+        for (const name of decision.buttons || []) {
+          const bit = NAME_TO_PS1[name];
+          if (!bit) continue;
+          combinedMask |= bit;
+          if (
+            bit === PS1Button.UP ||
+            bit === PS1Button.DOWN ||
+            bit === PS1Button.LEFT ||
+            bit === PS1Button.RIGHT
+          ) {
+            dirMask |= bit;
+          } else {
+            actionMask |= bit;
+          }
+        }
+
+        aiLastNoteRef.current = decision.note;
+        setAiStatusNote(`AI Vision: ${decision.note}`);
+
+        const totalMs = Math.max(180, Math.min(1100, decision.durationMs || 550));
+
+        if (decision.tapMode === 'tap') {
+          aiVisionMaskRef.current = combinedMask;
+          await sleep(Math.min(200, totalMs));
+          if (cancelled) break;
+          aiVisionMaskRef.current = 0;
+          await sleep(Math.max(120, totalMs - 200));
+        } else if (decision.tapMode === 'rapid' && actionMask !== 0) {
+          const endAt = Date.now() + totalMs;
+          let pulse = true;
+          while (!cancelled && Date.now() < endAt) {
+            aiVisionMaskRef.current = pulse ? dirMask | actionMask : dirMask;
+            pulse = !pulse;
+            await sleep(95);
+          }
+          aiVisionMaskRef.current = dirMask;
+        } else {
+          aiVisionMaskRef.current = combinedMask;
+          await sleep(totalMs);
+        }
+      }
+
+      aiVisionMaskRef.current = 0;
+    };
+
+    void runLoop();
+    return () => {
+      cancelled = true;
+      aiVisionMaskRef.current = 0;
+    };
+  }, [aiAutoPlay, isCommercialDiscMounted, ejsStarted, mountedDisc, showToast]);
+
+  // Host -> Guest live 2P frame stream for imported .bin/.iso/.chd games inside multiplayer rooms
+  useEffect(() => {
+    const shouldStream = Boolean(
+      isCommercialDiscMounted &&
+        ejsStarted &&
+        netplay.room &&
+        netplay.isHost &&
+        netplay.room.gameId === 'custom-psx' &&
+        netplay.room.players.length > 1,
+    );
+    if (!shouldStream) return;
+
+    let cancelled = false;
+    let busy = false;
+    const timer = window.setInterval(() => {
+      if (cancelled || busy || !ejsCaptureRef.current) return;
+      busy = true;
+      void ejsCaptureRef
+        .current(0.42)
+        .then((res) => {
+          if (!cancelled && res.dataUrl) {
+            netplay.sendStreamFrame(
+              res.dataUrl,
+              mountedDisc?.fileName || 'Imported PS1 Disc',
+              mountedDisc?.serial || '',
+            );
+          }
+        })
+        .finally(() => {
+          busy = false;
+        });
+    }, 145);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [
+    isCommercialDiscMounted,
+    ejsStarted,
+    netplay.room,
+    netplay.isHost,
+    netplay.sendStreamFrame,
+    mountedDisc,
+  ]);
 
   const activeGame =
     BUILTIN_GAMES.find((g) => g.id === activeGameId) || BUILTIN_GAMES[0];
 
   const handleSelectBuiltinGame = (gameId: GameDefinition['id']) => {
     setMountedDisc(null);
+    setMountedDiscFile(null);
+    setEjsStarted(false);
+    setAiErrorNote(null);
     setActiveGameId(gameId);
     engineRef.current = createInitialEngineState(gameId);
     setIsPaused(false);
@@ -541,19 +821,82 @@ export default function App() {
     showToast(`Disc dimuat: ${BUILTIN_GAMES.find((g) => g.id === gameId)?.title}`);
   };
 
+  const handleEjectDisc = () => {
+    setMountedDisc(null);
+    setMountedDiscFile(null);
+    setEjsStarted(false);
+    setAiErrorNote(null);
+    ejsVisionRef.current = { started: false, meanLuma: 0, motion: 0, visionReliable: false };
+    resetAutoPlayAiContext(aiCtxRef.current);
+    setActiveGameId('ridge-apex');
+    engineRef.current = createInitialEngineState('ridge-apex');
+    setIsPaused(false);
+    psxSound.playBootChime();
+    showToast('Disc dikeluarkan. Kembali ke koleksi disc bawaan.');
+  };
+
+  const handleInstallBiosFile = async (file: File) => {
+    try {
+      const bios = await inspectBiosFile(file);
+      await saveStoredBios(bios);
+      setInstalledBios(bios);
+      psxSound.playSaveChime();
+      showToast(
+        `BIOS ${bios.model} (${bios.fileName} · ${Math.round(bios.fileSize / 1024)} KB) berhasil dipasang & disimpan permanen.`,
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Gagal memasang file BIOS.');
+    }
+  };
+
+  const handleRemoveBios = async () => {
+    await clearStoredBios();
+    setInstalledBios(null);
+    showToast('BIOS retail dihapus. Kembali ke mode HLE BIOS bawaan.');
+  };
+
   const handleUploadDiscFile = async (file: File) => {
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    const meta = parsePlayStationFile(bytes, file.name);
-    setMountedDisc(meta);
-    if (meta.isExecutable && meta.exeBytes) {
-      mipsRef.current.loadPsxExe(meta.exeBytes);
-      setActiveGameId('custom-psx');
+    try {
+      const meta = await inspectPlayStationFile(file);
+      setMountedDisc(meta);
+
+      // Pure small homebrew PS-X EXE runs directly in our native MIPS R3000A interpreter
+      if (meta.isExecutable && meta.exeBytes) {
+        setMountedDiscFile(null);
+        mipsRef.current.loadPsxExe(meta.exeBytes);
+        setActiveGameId('custom-psx');
+        setMipsSnapshot(mipsRef.current.getSnapshot());
+        psxSound.playBootChime();
+        showToast(`PS-X EXE homebrew dimuat: ${meta.fileName} (PC: 0x${meta.pc0.toString(16)})`);
+        return;
+      }
+
+      // Commercial disc images (.bin, .iso, .chd, .pbp, .img, .cue, .zip) run on real WebAssembly PCSX-ReARMed
+      if (isCommercialDiscExtension(file.name) && meta.format !== 'UNKNOWN') {
+        ejsVisionRef.current = { started: false, meanLuma: 0, motion: 0, visionReliable: false };
+        resetAutoPlayAiContext(aiCtxRef.current);
+        setEjsStarted(false);
+        setAiErrorNote(null);
+        setMountedDiscFile(file);
+        setAiAutoPlay(false);
+        setIsPaused(false);
+        setActiveGameId('custom-psx');
+        if (netplay.room && netplay.isHost) {
+          netplay.selectRoomGame('custom-psx', meta.fileName, meta.serial);
+        }
+        showToast(
+          installedBios
+            ? `Memuat ${meta.fileName} (${meta.serial}) dengan BIOS ${installedBios.model}...`
+            : `Memuat ${meta.fileName} (${meta.serial}) dengan HLE BIOS bawaan. Pasang BIOS retail (.bin) jika game gagal boot.`,
+        );
+        return;
+      }
+
+      setMountedDiscFile(null);
       setMipsSnapshot(mipsRef.current.getSnapshot());
-      psxSound.playBootChime();
-      showToast(`PS-X EXE dimuat: ${meta.fileName} (PC: 0x${meta.pc0.toString(16)})`);
-    } else {
-      setMipsSnapshot(mipsRef.current.getSnapshot());
-      showToast(`${meta.fileName} diinspeksi (${meta.format} · ${meta.serial}). Lihat tab Hardware Debug.`);
+      showToast(meta.notes);
+    } catch (err) {
+      showToast(`Gagal membaca file disc: ${err instanceof Error ? err.message : 'Unknown error'}`);
     }
   };
 
@@ -683,6 +1026,7 @@ export default function App() {
     const gId = packet.gameId as GameDefinition['id'];
     if (gId === 'ridge-apex' || gId === 'cyber-strikers' || gId === 'valkyrie-grid') {
       setMountedDisc(null);
+      setMountedDiscFile(null);
       setActiveGameId(gId);
       engineRef.current = createInitialEngineState(gId);
     }
@@ -700,6 +1044,7 @@ export default function App() {
     const gId = save.gameId as GameDefinition['id'];
     if (gId === 'ridge-apex' || gId === 'cyber-strikers' || gId === 'valkyrie-grid') {
       setMountedDisc(null);
+      setMountedDiscFile(null);
       setActiveGameId(gId);
       engineRef.current = createInitialEngineState(gId);
     }
@@ -815,6 +1160,20 @@ export default function App() {
               canvasRef={canvasRef}
               activeGame={activeGame}
               mountedDisc={mountedDisc}
+              mountedDiscFile={mountedDiscFile}
+              installedBios={installedBios}
+              inputMask={uiLocalMask}
+              p2InputMask={uiP2Mask}
+              captureBridgeRef={ejsCaptureRef}
+              remoteStreamFrame={netplay.remoteStream}
+              isHostStreamViewer={Boolean(
+                netplay.room &&
+                  !netplay.isHost &&
+                  netplay.room.gameId === 'custom-psx' &&
+                  !isCommercialDiscMounted,
+              )}
+              aiStatusNote={aiStatusNote}
+              aiErrorNote={aiErrorNote}
               isPaused={isPaused}
               crtScanlines={crtScanlines}
               widescreen={widescreen}
@@ -857,8 +1216,15 @@ export default function App() {
                 setAiAutoPlay((prev) => {
                   const next = !prev;
                   if (next) {
+                    setAiErrorNote(null);
                     resetAutoPlayAiContext(aiCtxRef.current);
-                    showToast('AI Auto-Play aktif: menekan START, memilih New Game, lalu bermain otomatis.');
+                    if (mountedDiscFile) {
+                      showToast(
+                        'AI Vision aktif: membaca layar game secara langsung agar setiap aksi tombol sinkron.',
+                      );
+                    } else {
+                      showToast('AI Auto-Play aktif: menekan START, memilih New Game, lalu bermain otomatis.');
+                    }
                   } else {
                     showToast('AI dimatikan. Kontrol manual aktif.');
                   }
@@ -868,11 +1234,18 @@ export default function App() {
               onOpenGameShark={() => setShowGameSharkDrawer(true)}
               onSelectBuiltinGame={handleSelectBuiltinGame}
               onUploadDiscFile={handleUploadDiscFile}
+              onInstallBiosFile={(file) => void handleInstallBiosFile(file)}
+              onRemoveBios={() => void handleRemoveBios()}
+              onEjectDisc={handleEjectDisc}
               onQuickSaveCloud={() => void handleQuickSaveCloud()}
               onQuickLoadCloud={handleQuickLoadCloud}
               onSyncSaveToRoom={() => void handleSyncSaveToRoom()}
               onSubmitLeaderboard={() => void handleSubmitLeaderboard()}
               onOpenMultiplayer={() => setActiveTab('multiplayer')}
+              onEjsGameStarted={() => {
+                ejsVisionRef.current.started = true;
+                setEjsStarted(true);
+              }}
               renderController={(fullscreenMode) =>
                 showVirtualPad ? (
                   <DualShockController
@@ -932,14 +1305,29 @@ export default function App() {
             sharedSaves={sharedSaves}
             leaderboard={leaderboard}
             incomingSyncPacket={incomingSyncPacket}
-            onCreateRoom={(name, gameId, isPublic) => {
-              netplay.createRoom(name, gameId, playerDisplayName, user?.uid || 'guest', isPublic);
+            activeImportedGame={
+              isCommercialDiscMounted && mountedDisc
+                ? { title: mountedDisc.fileName, serial: mountedDisc.serial }
+                : null
+            }
+            onCreateRoom={(name, gameId, isPublic, customGameTitle, customGameSerial) => {
+              netplay.createRoom(
+                name,
+                gameId,
+                playerDisplayName,
+                user?.uid || 'guest',
+                isPublic,
+                customGameTitle,
+                customGameSerial,
+              );
             }}
             onJoinRoom={(code) => {
               netplay.joinRoom(code, playerDisplayName, user?.uid || 'guest');
             }}
             onLeaveRoom={netplay.leaveRoom}
-            onSelectRoomGame={(gameId) => netplay.selectRoomGame(gameId)}
+            onSelectRoomGame={(gameId, customGameTitle, customGameSerial) =>
+              netplay.selectRoomGame(gameId, customGameTitle, customGameSerial)
+            }
             onSwapPort={(cid, port) => netplay.swapPlayerPort(cid, port)}
             onPushSaveToRoom={() => void handleSyncSaveToRoom()}
             onApplySyncedSave={handleApplySyncedSave}
@@ -984,6 +1372,7 @@ export default function App() {
                   const gId = payload.gameId as GameDefinition['id'];
                   if (gId === 'ridge-apex' || gId === 'cyber-strikers' || gId === 'valkyrie-grid') {
                     setMountedDisc(null);
+                    setMountedDiscFile(null);
                     setActiveGameId(gId);
                     engineRef.current = createInitialEngineState(gId);
                   }
@@ -1036,6 +1425,7 @@ export default function App() {
               const gId = save.gameId as GameDefinition['id'];
               if (gId === 'ridge-apex' || gId === 'cyber-strikers' || gId === 'valkyrie-grid') {
                 setMountedDisc(null);
+                setMountedDiscFile(null);
                 setActiveGameId(gId);
                 engineRef.current = createInitialEngineState(gId);
               }
