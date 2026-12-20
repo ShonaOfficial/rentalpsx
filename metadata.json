@@ -1,0 +1,8 @@
+{
+  "name": "PSX CloudStation",
+  "description": "Online multiplayer PlayStation 1 emulator with cloud memory cards, real-time controller sync, and PS-X EXE/disc execution.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

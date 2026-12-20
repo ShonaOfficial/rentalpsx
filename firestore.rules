@@ -1,0 +1,212 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: Default-deny all paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Global Hardened Helpers
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isVerifiedUser() && request.auth.uid == uid;
+    }
+
+    // Entity Validators
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'preferredRegion', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'photoURL', 'preferredRegion', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80
+        && (!('email' in data) || (data.email is string && data.email.size() <= 160))
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500))
+        && data.preferredRegion in ['NTSC-U', 'NTSC-J', 'PAL']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMemoryCard(data) {
+      return data.keys().hasAll(['ownerId', 'slotNumber', 'label', 'mcrBase64', 'usedBlocks', 'blocks', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'slotNumber', 'label', 'mcrBase64', 'usedBlocks', 'blocks', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.slotNumber is int && data.slotNumber >= 1 && data.slotNumber <= 2
+        && data.label is string && data.label.size() >= 1 && data.label.size() <= 64
+        && data.mcrBase64 is string && data.mcrBase64.size() >= 4 && data.mcrBase64.size() <= 200000
+        && data.usedBlocks is int && data.usedBlocks >= 0 && data.usedBlocks <= 15
+        && data.blocks is list && data.blocks.size() <= 15
+        && (data.blocks.size() == 0 || data.blocks[0] is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSaveState(data) {
+      return data.keys().hasAll(['ownerId', 'gameId', 'gameTitle', 'serial', 'slot', 'stateData', 'playTimeSeconds', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'gameId', 'gameTitle', 'serial', 'slot', 'stateData', 'thumbnailDataUrl', 'playTimeSeconds', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.gameId) && data.gameId.size() <= 64
+        && data.gameTitle is string && data.gameTitle.size() >= 1 && data.gameTitle.size() <= 100
+        && data.serial is string && data.serial.size() >= 1 && data.serial.size() <= 32
+        && data.slot is int && data.slot >= 1 && data.slot <= 8
+        && data.stateData is map && data.stateData.size() <= 40
+        && (!('thumbnailDataUrl' in data) || (data.thumbnailDataUrl is string && data.thumbnailDataUrl.size() <= 80000))
+        && data.playTimeSeconds is number && data.playTimeSeconds >= 0 && data.playTimeSeconds <= 9999999
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSharedSave(data) {
+      return data.keys().hasAll(['ownerId', 'ownerName', 'roomCode', 'gameId', 'gameTitle', 'serial', 'stateData', 'isPublic', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'ownerName', 'roomCode', 'gameId', 'gameTitle', 'serial', 'stateData', 'mcrBlockBase64', 'isPublic', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 80
+        && data.roomCode is string && data.roomCode.size() >= 1 && data.roomCode.size() <= 16 && data.roomCode.matches('^[A-Z0-9\\-]+$')
+        && isValidId(data.gameId) && data.gameId.size() <= 64
+        && data.gameTitle is string && data.gameTitle.size() >= 1 && data.gameTitle.size() <= 100
+        && data.serial is string && data.serial.size() >= 1 && data.serial.size() <= 32
+        && data.stateData is map && data.stateData.size() <= 40
+        && (!('mcrBlockBase64' in data) || (data.mcrBlockBase64 is string && data.mcrBlockBase64.size() <= 16000))
+        && data.isPublic is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLeaderboardEntry(data) {
+      return data.keys().hasAll(['userId', 'playerName', 'gameId', 'metricLabel', 'scoreValue', 'formattedValue', 'isPublic', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'playerName', 'gameId', 'metricLabel', 'scoreValue', 'formattedValue', 'isPublic', 'updatedAt'])
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && data.playerName is string && data.playerName.size() >= 1 && data.playerName.size() <= 80
+        && isValidId(data.gameId) && data.gameId.size() <= 64
+        && data.metricLabel is string && data.metricLabel.size() >= 1 && data.metricLabel.size() <= 40
+        && data.scoreValue is number
+        && data.formattedValue is string && data.formattedValue.size() >= 1 && data.formattedValue.size() <= 40
+        && data.isPublic is bool
+        && data.updatedAt is timestamp;
+    }
+
+    // 1. User Profiles (PII isolated to owner)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoURL', 'preferredRegion', 'updatedAt']);
+      allow delete: if isValidId(userId) && isOwner(userId);
+    }
+
+    // 2. Virtual PS1 Memory Cards (Owner-scoped)
+    match /memoryCards/{cardId} {
+      allow get: if isValidId(cardId) && isVerifiedUser() && existing().ownerId == request.auth.uid;
+      allow list: if isVerifiedUser() && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(cardId)
+        && isVerifiedUser()
+        && isValidMemoryCard(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(cardId)
+        && isVerifiedUser()
+        && existing().ownerId == request.auth.uid
+        && isValidMemoryCard(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().slotNumber == existing().slotNumber
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['label', 'mcrBase64', 'usedBlocks', 'blocks', 'updatedAt']);
+      allow delete: if isValidId(cardId) && isVerifiedUser() && existing().ownerId == request.auth.uid;
+    }
+
+    // 3. Emulator Save States (Owner-scoped)
+    match /saveStates/{saveId} {
+      allow get: if isValidId(saveId) && isVerifiedUser() && existing().ownerId == request.auth.uid;
+      allow list: if isVerifiedUser() && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(saveId)
+        && isVerifiedUser()
+        && isValidSaveState(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(saveId)
+        && isVerifiedUser()
+        && existing().ownerId == request.auth.uid
+        && isValidSaveState(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().gameId == existing().gameId
+        && incoming().slot == existing().slot
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['gameTitle', 'serial', 'stateData', 'thumbnailDataUrl', 'playTimeSeconds', 'updatedAt']);
+      allow delete: if isValidId(saveId) && isVerifiedUser() && existing().ownerId == request.auth.uid;
+    }
+
+    // 4. Shared Saves for Multiplayer Sync
+    match /sharedSaves/{saveId} {
+      allow get: if isValidId(saveId) && isVerifiedUser() && (existing().isPublic == true || existing().ownerId == request.auth.uid);
+      allow list: if isVerifiedUser() && (existing().isPublic == true || existing().ownerId == request.auth.uid);
+      allow create: if isValidId(saveId)
+        && isVerifiedUser()
+        && isValidSharedSave(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(saveId)
+        && isVerifiedUser()
+        && existing().ownerId == request.auth.uid
+        && isValidSharedSave(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['ownerName', 'roomCode', 'gameId', 'gameTitle', 'serial', 'stateData', 'mcrBlockBase64', 'isPublic', 'updatedAt']);
+      allow delete: if isValidId(saveId) && isVerifiedUser() && existing().ownerId == request.auth.uid;
+    }
+
+    // 5. Cross-Player Synchronized Leaderboards
+    match /leaderboards/{entryId} {
+      allow get: if isValidId(entryId) && isVerifiedUser() && existing().isPublic == true;
+      allow list: if isVerifiedUser() && existing().isPublic == true;
+      allow create: if isValidId(entryId)
+        && isVerifiedUser()
+        && isValidLeaderboardEntry(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(entryId)
+        && isVerifiedUser()
+        && existing().userId == request.auth.uid
+        && isValidLeaderboardEntry(incoming())
+        && incoming().userId == existing().userId
+        && incoming().gameId == existing().gameId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['playerName', 'metricLabel', 'scoreValue', 'formattedValue', 'isPublic', 'updatedAt']);
+      allow delete: if isValidId(entryId) && isVerifiedUser() && existing().userId == request.auth.uid;
+    }
+  }
+}

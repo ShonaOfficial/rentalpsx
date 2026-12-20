@@ -1,0 +1,261 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated player profile and emulator preferences.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "preferredRegion": {
+          "type": "string",
+          "enum": ["NTSC-U", "NTSC-J", "PAL"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "preferredRegion", "createdAt", "updatedAt"]
+    },
+    "MemoryCard": {
+      "title": "MemoryCard",
+      "description": "Virtual 128KB 15-block PS1 Memory Card synced to cloud storage.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "slotNumber": {
+          "type": "integer"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "mcrBase64": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 200000
+        },
+        "usedBlocks": {
+          "type": "integer"
+        },
+        "blocks": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "slotNumber", "label", "mcrBase64", "usedBlocks", "blocks", "createdAt", "updatedAt"]
+    },
+    "SaveState": {
+      "title": "SaveState",
+      "description": "Emulator save state snapshot with frame preview and game state map.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "gameId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "gameTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "serial": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "slot": {
+          "type": "integer"
+        },
+        "stateData": {
+          "type": "object"
+        },
+        "thumbnailDataUrl": {
+          "type": "string",
+          "maxLength": 80000
+        },
+        "playTimeSeconds": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "gameId", "gameTitle", "serial", "slot", "stateData", "playTimeSeconds", "createdAt", "updatedAt"]
+    },
+    "SharedSave": {
+      "title": "SharedSave",
+      "description": "Cloud save snapshot shared with multiplayer rooms or community players.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "roomCode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16,
+          "pattern": "^[A-Z0-9\\-]+$"
+        },
+        "gameId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "gameTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "serial": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "stateData": {
+          "type": "object"
+        },
+        "mcrBlockBase64": {
+          "type": "string",
+          "maxLength": 16000
+        },
+        "isPublic": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "ownerName", "roomCode", "gameId", "gameTitle", "serial", "stateData", "isPublic", "createdAt", "updatedAt"]
+    },
+    "LeaderboardEntry": {
+      "title": "LeaderboardEntry",
+      "description": "Synced player record across games.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "playerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "gameId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "metricLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "scoreValue": {
+          "type": "number"
+        },
+        "formattedValue": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "isPublic": {
+          "type": "boolean"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["userId", "playerName", "gameId", "metricLabel", "scoreValue", "formattedValue", "isPublic", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile and PS1 emulator region preference."
+    },
+    "/memoryCards/{cardId}": {
+      "schema": { "$ref": "#/entities/MemoryCard" },
+      "description": "Owner-scoped 128KB 15-block virtual PS1 Memory Cards."
+    },
+    "/saveStates/{saveId}": {
+      "schema": { "$ref": "#/entities/SaveState" },
+      "description": "Owner-scoped emulator save states."
+    },
+    "/sharedSaves/{saveId}": {
+      "schema": { "$ref": "#/entities/SharedSave" },
+      "description": "Multiplayer-synced and public shared save snapshots."
+    },
+    "/leaderboards/{entryId}": {
+      "schema": { "$ref": "#/entities/LeaderboardEntry" },
+      "description": "Cross-player synchronized score and lap records."
+    }
+  }
+}
