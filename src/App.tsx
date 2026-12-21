@@ -627,7 +627,7 @@ export default function App() {
           continue;
         }
 
-        const cap = await ejsCaptureRef.current(0.65);
+        const cap = await ejsCaptureRef.current(0.78, 480, 360);
         if (cancelled) break;
 
         if (!cap.dataUrl || cap.error) {
@@ -664,13 +664,20 @@ export default function App() {
         setAiStatusNote(
           aiLastNoteRef.current
             ? `AI Vision: ${aiLastNoteRef.current}`
-            : 'AI Vision: Membaca layar game...',
+            : 'AI Vision: Mendeteksi musuh & ancaman...',
         );
 
         let decision: {
           screenType: string;
-          buttons: string[];
-          tapMode: 'hold' | 'tap' | 'rapid';
+          enemyDetected: boolean;
+          enemyDirection: string;
+          incomingHazard: boolean;
+          enemySummary: string;
+          move: string[];
+          shouldShoot: boolean;
+          shouldBomb: boolean;
+          shouldJump: boolean;
+          extraButtons: string[];
           durationMs: number;
           note: string;
         };
@@ -702,13 +709,9 @@ export default function App() {
 
         if (cancelled) break;
 
-        let combinedMask = 0;
         let dirMask = 0;
-        let actionMask = 0;
-        for (const name of decision.buttons || []) {
+        for (const name of decision.move || []) {
           const bit = NAME_TO_PS1[name];
-          if (!bit) continue;
-          combinedMask |= bit;
           if (
             bit === PS1Button.UP ||
             bit === PS1Button.DOWN ||
@@ -716,34 +719,73 @@ export default function App() {
             bit === PS1Button.RIGHT
           ) {
             dirMask |= bit;
-          } else {
-            actionMask |= bit;
           }
         }
 
-        aiLastNoteRef.current = decision.note;
-        setAiStatusNote(`AI Vision: ${decision.note}`);
+        let extraMask = 0;
+        for (const name of decision.extraButtons || []) {
+          const bit = NAME_TO_PS1[name];
+          if (!bit) continue;
+          // Never allow accidental START pause during active gameplay
+          if (decision.screenType === 'gameplay' && bit === PS1Button.START) continue;
+          extraMask |= bit;
+        }
 
-        const totalMs = Math.max(180, Math.min(1100, decision.durationMs || 550));
+        const threatTag = decision.enemyDetected
+          ? `[Musuh: ${decision.enemyDirection || 'terdeteksi'}]`
+          : decision.screenType === 'gameplay'
+          ? '[Aman]'
+          : `[${decision.screenType}]`;
 
-        if (decision.tapMode === 'tap') {
-          aiVisionMaskRef.current = combinedMask;
-          await sleep(Math.min(200, totalMs));
+        aiLastNoteRef.current = decision.enemySummary
+          ? `${decision.note} (${decision.enemySummary})`
+          : decision.note;
+        setAiStatusNote(`AI Vision ${threatTag}: ${decision.note}`);
+
+        const totalMs = Math.max(240, Math.min(900, decision.durationMs || 500));
+
+        if (decision.screenType === 'boot') {
+          aiVisionMaskRef.current = 0;
+          await sleep(totalMs);
+        } else if (decision.screenType !== 'gameplay') {
+          // Title, menu, cutscene, gameover, paused -> crisp single tap on extraButtons
+          aiVisionMaskRef.current = dirMask | extraMask;
+          await sleep(Math.min(180, totalMs));
           if (cancelled) break;
           aiVisionMaskRef.current = 0;
-          await sleep(Math.max(120, totalMs - 200));
-        } else if (decision.tapMode === 'rapid' && actionMask !== 0) {
-          const endAt = Date.now() + totalMs;
-          let pulse = true;
-          while (!cancelled && Date.now() < endAt) {
-            aiVisionMaskRef.current = pulse ? dirMask | actionMask : dirMask;
-            pulse = !pulse;
-            await sleep(95);
-          }
-          aiVisionMaskRef.current = dirMask;
+          await sleep(Math.max(140, totalMs - 180));
         } else {
-          aiVisionMaskRef.current = combinedMask;
-          await sleep(totalMs);
+          // Active gameplay: run independent rapid-fire Square (shoot), clean Circle (bomb), and Cross (jump) timings
+          const startAt = Date.now();
+          const endAt = startAt + totalMs;
+          while (!cancelled && Date.now() < endAt) {
+            const elapsed = Date.now() - startAt;
+            let frameMask = dirMask | extraMask;
+
+            // Rapid-fire Square (mandatory for continuous shooting in Metal Slug X)
+            if (decision.shouldShoot && elapsed % 120 < 65) {
+              frameMask |= PS1Button.SQUARE;
+            }
+
+            // Clean Circle bomb/grenade throws (1st immediately, 2nd mid-window for heavy threats)
+            if (decision.shouldBomb) {
+              const firstBomb = elapsed >= 0 && elapsed < 115;
+              const secondBomb = totalMs >= 520 && elapsed >= 300 && elapsed < 415;
+              if (firstBomb || secondBomb) {
+                frameMask |= PS1Button.CIRCLE;
+              }
+            }
+
+            // Full jump arc on Cross (avoid rapid fluttering)
+            if (decision.shouldJump && elapsed < 230) {
+              frameMask |= PS1Button.CROSS;
+            }
+
+            aiVisionMaskRef.current = frameMask;
+            await sleep(40);
+          }
+          // Keep aiming direction briefly while next frame is analyzed, release triggers cleanly
+          aiVisionMaskRef.current = dirMask;
         }
       }
 

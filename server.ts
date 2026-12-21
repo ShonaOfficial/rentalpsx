@@ -220,14 +220,23 @@ async function startServer() {
         model: 'gemini-helium',
         store: false,
         system_instruction:
-          'Kamu adalah AI pemain PlayStation 1 (PS1) yang melihat screenshot live game. Analisis kondisi layar dengan tepat dan pilih tombol DualShock P1 terbaik agar permainan benar-benar sinkron dengan apa yang terlihat di layar.\n' +
-          '- Pada layar BIOS/loading hitam: jangan tekan tombol (buttons: [], durationMs: 600).\n' +
-          '- Pada layar judul / PRESS START / intro FMV: tekan START atau CROSS (tapMode: "tap").\n' +
-          '- Pada layar menu (mis. ARCADE / NEW GAME / 1P START): pastikan kursor di pilihan bermain utama, lalu tekan CROSS atau START (tapMode: "tap"). Jangan memilih OPTION/GALLERY/SOUND.\n' +
-          '- Pada layar Game Over / Continue: tekan CROSS atau START (tapMode: "tap").\n' +
-          '- Pada layar pause tidak sengaja: tekan START (tapMode: "tap").\n' +
-          '- Saat gameplay aktif (contoh Metal Slug X: SQUARE=tembak, CROSS=lompat, CIRCLE=granat, RIGHT/LEFT/UP/DOWN=gerak/bidik/jongkok): bereaksi nyata terhadap posisi musuh, peluru, jurang, rintangan, atau arah jalan! Jangan menekan START saat gameplay aktif.\n' +
-          '- Tulis field "note" singkat (maks 8 kata) dalam Bahasa Indonesia.',
+          'Kamu adalah pemain pro PlayStation 1 (PS1) yang menganalisis screenshot gameplay secara presisi sebelum menekan tombol.\n' +
+          'LANGKAH 1 — OBSERVASI VISUAL:\n' +
+          '- Identifikasi screenType: boot/loading hitam, title (PRESS START), menu (ARCADE/NEW GAME), cutscene, gameplay, gameover/continue, atau paused.\n' +
+          '- Saat gameplay, cari posisi pemain dan SEMUA ancaman: prajurit musuh, tank, helikopter, turret, bos, peluru/roket/granat musuh, jurang/lubang, serta peti/tawanan (POW).\n' +
+          '- Tentukan enemyDetected, enemyDirection (left/right/above/below/multiple/none), incomingHazard, dan enemySummary singkat.\n\n' +
+          'LANGKAH 2 — KEPUTUSAN KOMBAT (KHUSUSNYA METAL SLUG X & RUN-AND-GUN/ACTION):\n' +
+          '- Menu/title/gameover/paused: shouldShoot=false, shouldBomb=false, shouldJump=false, move=[], isi extraButtons dengan ["START"] atau ["CROSS"] (jangan pilih OPTION/GALLERY).\n' +
+          '- Boot/loading hitam: semua false, move=[], extraButtons=[], durationMs=500.\n' +
+          '- Gameplay Metal Slug X (default PS1: SQUARE=tembak cepat, CIRCLE=lempar bom/granat, CROSS=lompat):\n' +
+          '  * Jika ada musuh di KANAN -> move:["RIGHT"] (atau [] jika terlalu dekat), shouldShoot:true.\n' +
+          '  * Jika ada musuh di KIRI/belakang -> move:["LEFT"], shouldShoot:true (jangan kabur membelakangi!).\n' +
+          '  * Jika ada musuh di ATAS (helikopter/menara/balkon) -> move:["UP"] atau ["RIGHT","UP"], shouldShoot:true.\n' +
+          '  * Jika ada TANK, KENDARAAN BERLAPIS, BOS, TURRET, atau >=2 musuh berkumpul -> WAJIB shouldShoot:true DAN shouldBomb:true!\n' +
+          '  * Jika ada peluru/roket/bom mengarah ke pemain atau ada rintangan/jurang -> shouldJump:true.\n' +
+          '  * Jika TIDAK ada musuh di layar -> move:["RIGHT"] untuk maju, shouldShoot:false, shouldBomb:false (kecuali ada peti/barrels/POW untuk ditembak).\n' +
+          '  * JANGAN PERNAH memasukkan START ke extraButtons saat gameplay aktif.\n' +
+          '- Tulis "note" singkat (maks 8 kata Bahasa Indonesia) menjelaskan ancaman & aksi.',
         input: [
           {
             type: 'image',
@@ -236,11 +245,11 @@ async function startServer() {
           },
           {
             type: 'text',
-            text: `Game: ${gameTitle}${serial ? ` (${serial})` : ''}.${lastNote ? ` Aksi sebelumnya: "${lastNote}".` : ''} Tentukan aksi controller PS1 berikutnya berdasarkan frame ini.`,
+            text: `Game: ${gameTitle}${serial ? ` (${serial})` : ''}.${lastNote ? ` Aksi terakhir: "${lastNote}".` : ''} Identifikasi musuh & bahaya di layar ini lalu putuskan gerak, tembak (shouldShoot), bom (shouldBomb), dan lompat (shouldJump).`,
           },
         ],
         generation_config: {
-          thinking_level: 'minimal',
+          thinking_level: 'low',
         },
         response_format: {
           type: 'text',
@@ -252,29 +261,50 @@ async function startServer() {
                 type: 'string',
                 enum: ['boot', 'title', 'menu', 'cutscene', 'gameplay', 'gameover', 'paused'],
               },
-              buttons: {
+              enemyDetected: { type: 'boolean' },
+              enemyDirection: {
+                type: 'string',
+                enum: ['none', 'left', 'right', 'above', 'below', 'multiple'],
+              },
+              incomingHazard: { type: 'boolean' },
+              enemySummary: { type: 'string' },
+              move: {
+                type: 'array',
+                items: {
+                  type: 'string',
+                  enum: ['UP', 'DOWN', 'LEFT', 'RIGHT'],
+                },
+              },
+              shouldShoot: { type: 'boolean' },
+              shouldBomb: { type: 'boolean' },
+              shouldJump: { type: 'boolean' },
+              extraButtons: {
                 type: 'array',
                 items: {
                   type: 'string',
                   enum: [
-                    'UP', 'DOWN', 'LEFT', 'RIGHT',
                     'CROSS', 'CIRCLE', 'SQUARE', 'TRIANGLE',
                     'L1', 'R1', 'L2', 'R2', 'START', 'SELECT',
                   ],
                 },
               },
-              tapMode: {
-                type: 'string',
-                enum: ['hold', 'tap', 'rapid'],
-              },
-              durationMs: {
-                type: 'integer',
-              },
-              note: {
-                type: 'string',
-              },
+              durationMs: { type: 'integer' },
+              note: { type: 'string' },
             },
-            required: ['screenType', 'buttons', 'tapMode', 'durationMs', 'note'],
+            required: [
+              'screenType',
+              'enemyDetected',
+              'enemyDirection',
+              'incomingHazard',
+              'enemySummary',
+              'move',
+              'shouldShoot',
+              'shouldBomb',
+              'shouldJump',
+              'extraButtons',
+              'durationMs',
+              'note',
+            ],
           },
         },
       });
@@ -282,28 +312,60 @@ async function startServer() {
       const rawText = interaction.output_text?.trim() || '';
       const parsed = JSON.parse(rawText) as {
         screenType?: string;
-        buttons?: unknown[];
-        tapMode?: string;
+        enemyDetected?: boolean;
+        enemyDirection?: string;
+        incomingHazard?: boolean;
+        enemySummary?: string;
+        move?: unknown[];
+        shouldShoot?: boolean;
+        shouldBomb?: boolean;
+        shouldJump?: boolean;
+        extraButtons?: unknown[];
         durationMs?: number;
         note?: string;
       };
 
-      const buttons = Array.isArray(parsed.buttons)
-        ? parsed.buttons
+      const validDirs = new Set(['UP', 'DOWN', 'LEFT', 'RIGHT']);
+      const move = Array.isArray(parsed.move)
+        ? parsed.move
             .map((b) => String(b).toUpperCase())
-            .filter((b) => VALID_PS1_BUTTONS.has(b))
-            .slice(0, 4)
+            .filter((b) => validDirs.has(b))
+            .slice(0, 2)
         : [];
-      const tapMode =
-        parsed.tapMode === 'tap' || parsed.tapMode === 'rapid' ? parsed.tapMode : 'hold';
+      const extraButtons = Array.isArray(parsed.extraButtons)
+        ? parsed.extraButtons
+            .map((b) => String(b).toUpperCase())
+            .filter((b) => VALID_PS1_BUTTONS.has(b) && !validDirs.has(b))
+            .slice(0, 3)
+        : [];
       const durationMs =
         typeof parsed.durationMs === 'number'
-          ? Math.max(180, Math.min(1100, Math.round(parsed.durationMs)))
-          : 550;
-      const note = sanitizeText(parsed.note, 80) || 'AI membaca layar game';
+          ? Math.max(240, Math.min(900, Math.round(parsed.durationMs)))
+          : 500;
       const screenType = sanitizeText(parsed.screenType, 20) || 'gameplay';
+      const enemyDetected = Boolean(parsed.enemyDetected);
+      const enemyDirection = sanitizeText(parsed.enemyDirection, 16) || 'none';
+      const incomingHazard = Boolean(parsed.incomingHazard);
+      const enemySummary = sanitizeText(parsed.enemySummary, 60) || '';
+      const shouldShoot = Boolean(parsed.shouldShoot);
+      const shouldBomb = Boolean(parsed.shouldBomb);
+      const shouldJump = Boolean(parsed.shouldJump);
+      const note = sanitizeText(parsed.note, 80) || (enemyDetected ? 'Menyerang musuh' : 'Maju hati-hati');
 
-      res.json({ screenType, buttons, tapMode, durationMs, note });
+      res.json({
+        screenType,
+        enemyDetected,
+        enemyDirection,
+        incomingHazard,
+        enemySummary,
+        move,
+        shouldShoot,
+        shouldBomb,
+        shouldJump,
+        extraButtons,
+        durationMs,
+        note,
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Gagal menghubungi layanan AI Vision.';
       const status =

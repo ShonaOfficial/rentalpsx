@@ -8,7 +8,11 @@ export interface EjsCaptureResult {
   error?: string;
 }
 
-export type EjsCaptureFn = (quality?: number) => Promise<EjsCaptureResult>;
+export type EjsCaptureFn = (
+  quality?: number,
+  width?: number,
+  height?: number,
+) => Promise<EjsCaptureResult>;
 
 interface EmulatorJsPlayerProps {
   gameFile: File;
@@ -68,7 +72,7 @@ export const EmulatorJsPlayer: React.FC<EmulatorJsPlayerProps> = ({
   // Expose on-demand single-frame JPEG capture for both Gemini Vision AI and Host->Guest 2P streaming
   useEffect(() => {
     if (!captureBridgeRef) return;
-    captureBridgeRef.current = (quality = 0.6) =>
+    captureBridgeRef.current = (quality = 0.6, width = 320, height = 240) =>
       new Promise<EjsCaptureResult>((resolve) => {
         const win = iframeRef.current?.contentWindow;
         if (!win) {
@@ -79,12 +83,12 @@ export const EmulatorJsPlayer: React.FC<EmulatorJsPlayerProps> = ({
         const timeout = window.setTimeout(() => {
           pendingCapturesRef.current.delete(reqId);
           resolve({ dataUrl: null, meanLuma: 0, error: 'capture_timeout' });
-        }, 1200);
+        }, 1400);
         pendingCapturesRef.current.set(reqId, (res) => {
           window.clearTimeout(timeout);
           resolve(res);
         });
-        win.postMessage({ type: 'psx_ejs_capture_req', reqId, quality }, '*');
+        win.postMessage({ type: 'psx_ejs_capture_req', reqId, quality, width, height }, '*');
       });
     return () => {
       if (captureBridgeRef) captureBridgeRef.current = null;
@@ -278,7 +282,7 @@ export const EmulatorJsPlayer: React.FC<EmulatorJsPlayerProps> = ({
     capCanvas.height = 240;
     const capCtx = capCanvas.getContext('2d', { willReadFrequently: true });
 
-    const captureFrame = (reqId, quality) => {
+    const captureFrame = (reqId, quality, width, height) => {
       requestAnimationFrame(() => {
         const gameCanvas = document.querySelector('#game canvas');
         if (!gameCanvas || gameCanvas.width === 0 || gameCanvas.height === 0 || !capCtx) {
@@ -286,17 +290,24 @@ export const EmulatorJsPlayer: React.FC<EmulatorJsPlayerProps> = ({
           return;
         }
         try {
-          capCtx.drawImage(gameCanvas, 0, 0, 320, 240);
+          const w = typeof width === 'number' ? Math.max(160, Math.min(640, Math.round(width))) : 320;
+          const h = typeof height === 'number' ? Math.max(120, Math.min(480, Math.round(height))) : 240;
+          if (capCanvas.width !== w || capCanvas.height !== h) {
+            capCanvas.width = w;
+            capCanvas.height = h;
+          }
+          capCtx.drawImage(gameCanvas, 0, 0, w, h);
           // Sample mean brightness on sparse grid so we can detect unreadable black WebGL buffers
-          const px = capCtx.getImageData(0, 0, 320, 240).data;
+          const px = capCtx.getImageData(0, 0, w, h).data;
           let sum = 0;
           let count = 0;
-          for (let i = 0; i < px.length; i += 640) {
+          const step = Math.max(64, Math.floor(px.length / 400) * 4);
+          for (let i = 0; i < px.length; i += step) {
             sum += (px[i] * 3 + px[i + 1] * 6 + px[i + 2]) / 10;
             count++;
           }
           const meanLuma = count > 0 ? sum / count : 0;
-          const q = typeof quality === 'number' ? Math.max(0.3, Math.min(0.85, quality)) : 0.6;
+          const q = typeof quality === 'number' ? Math.max(0.3, Math.min(0.88, quality)) : 0.6;
           const dataUrl = capCanvas.toDataURL('image/jpeg', q);
           window.parent.postMessage({ type: 'psx_ejs_capture_res', reqId, dataUrl, meanLuma }, '*');
         } catch {
@@ -315,7 +326,7 @@ export const EmulatorJsPlayer: React.FC<EmulatorJsPlayerProps> = ({
           applyInputMask(p, nextMask, false);
         }
       } else if (event.data.type === 'psx_ejs_capture_req' && typeof event.data.reqId === 'number') {
-        captureFrame(event.data.reqId, event.data.quality);
+        captureFrame(event.data.reqId, event.data.quality, event.data.width, event.data.height);
       }
     });
   </script>
